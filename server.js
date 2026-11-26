@@ -69,7 +69,29 @@ app.use("/ls", express.json(), async (req, res) => {
   }
 });
 
-// 4) Vite 빌드 결과물(정적 파일)
+// 4) 텔레그램 알림 전송 (봇 토큰은 서버에만 보관, 브라우저에는 노출되지 않음)
+app.post("/api/telegram", express.json(), async (req, res) => {
+  const { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } = process.env;
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+    return res.status(500).json({ error: "서버에 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 가 설정되지 않았습니다." });
+  }
+  const text = String(req.body?.text ?? "").slice(0, 1000);
+  if (!text) return res.status(400).json({ error: "text 가 비어 있습니다." });
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text }),
+    });
+    const j = await r.json();
+    if (!j.ok) return res.status(502).json({ error: `텔레그램 오류: ${j.description ?? r.status}` });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(502).json({ error: String(e) });
+  }
+});
+
+// 5) Vite 빌드 결과물(정적 파일)
 app.use(express.static(path.join(__dirname, "dist")));
 
 app.listen(PORT, "0.0.0.0", () => console.log(`server on :${PORT}`));

@@ -279,6 +279,162 @@ function QuoteRow({ t, q }: { t: Target; q?: Quote }) {
   );
 }
 
+// ───────── 코스닥150 선물 가격 알림 (목표가 도달 → 텔레그램) ─────────
+const ALERT_KEY = "ls-alert-kosdaq150";
+
+interface AlertState {
+  target: number;
+  dir: "up" | "down"; // up: 현재가 >= 목표가, down: 현재가 <= 목표가 (설정 시점의 현재가 기준)
+  status: "armed" | "sending" | "sent" | "error";
+  at?: number; // 발송 시각
+  msg?: string; // 오류 메시지
+}
+
+async function sendTelegram(text: string): Promise<void> {
+  const r = await fetch("/api/telegram", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    throw new Error(j.error ?? `텔레그램 전송 실패 (${r.status})`);
+  }
+}
+
+// 새로고침해도 알림이 유지되도록 localStorage에 저장 (발송 완료 건은 재발송 방지를 위해 그대로 유지)
+function loadAlert(): AlertState | null {
+  try {
+    const s = localStorage.getItem(ALERT_KEY);
+    if (!s) return null;
+    const a = JSON.parse(s) as AlertState;
+    return a.status === "sent" ? a : { ...a, status: "armed", msg: undefined };
+  } catch {
+    return null;
+  }
+}
+
+function PriceAlert({ target, quote }: { target?: Target; quote?: Quote }) {
+  const [input, setInput] = useState("");
+  const [alert, setAlert] = useState<AlertState | null>(loadAlert);
+  const [note, setNote] = useState("");
+
+  useEffect(() => {
+    try {
+      if (alert) localStorage.setItem(ALERT_KEY, JSON.stringify(alert));
+      else localStorage.removeItem(ALERT_KEY);
+    } catch {
+      /* 저장 불가 환경은 무시 */
+    }
+  }, [alert]);
+
+  // 시세가 들어올 때마다 목표가 도달 여부 확인 → 도달하면 한 번만 전송
+  useEffect(() => {
+    if (!alert || alert.status !== "armed" || !target || !quote) return;
+    if (!(quote.price > 0)) return;
+    const hit = alert.dir === "up" ? quote.price >= alert.target : quote.price <= alert.target;
+    if (!hit) return;
+
+    setAlert({ ...alert, status: "sending" }); // 즉시 상태 변경 → 중복 전송 방지
+    const d = target.digits;
+    const text = [
+      `🔔 ${target.label} 목표가 도달`,
+      `목표가: ${fmt(alert.target, d)} ${alert.dir === "up" ? "이상" : "이하"}`,
+      `현재가: ${fmt(quote.price, d)} (${MARK[dirOf(quote.sign)]} ${fmt(Math.abs(quote.change), d)}, ${quote.drate.toFixed(2)}%)`,
+      `종목: ${quote.name ?? ""} ${target.code}`.trim(),
+      `시각: ${new Date().toLocaleString("ko-KR", { hour12: false })}`,
+    ].join("\n");
+
+    sendTelegram(text)
+      .then(() => setAlert((a) => (a ? { ...a, status: "sent", at: Date.now(), msg: undefined } : a)))
+      .catch((e: unknown) =>
+        setAlert((a) => (a ? { ...a, status: "error", msg: e instanceof Error ? e.message : String(e) } : a)),
+      );
+  }, [quote, alert, target]);
+
+  const arm = () => {
+    const v = Number(input.replace(/,/g, ""));
+    if (!Number.isFinite(v) || v <= 0) {
+      setNote("목표가를 숫자로 입력하세요.");
+      return;
+    }
+    if (!quote) {
+      setNote("현재가를 수신한 뒤에 설정할 수 있습니다.");
+      return;
+    }
+    if (v === quote.price) {
+      setNote("현재가와 같은 값입니다. 다른 가격을 입력하세요.");
+      return;
+    }
+    setAlert({ target: v, dir: v > quote.price ? "up" : "down", status: "armed" });
+    setInput("");
+    setNote("");
+  };
+
+  const test = async () => {
+    setNote("테스트 전송 중…");
+    try {
+      await sendTelegram("✅ LS 시세 알림 테스트 메시지입니다.");
+      setNote("테스트 메시지를 보냈습니다. 텔레그램을 확인하세요.");
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const d = target?.digits ?? 2;
+  let statusLine = "설정된 알림이 없습니다.";
+  let statusColor = "#6b7280";
+  if (alert) {
+    const cond = `${fmt(alert.target, d)} ${alert.dir === "up" ? "이상" : "이하"}`;
+    if (alert.status === "armed") {
+      statusLine = `감시 중: ${cond} 도달 시 텔레그램 전송${quote ? ` (현재 ${fmt(quote.price, d)})` : ""}`;
+      statusColor = "#1c6ee0";
+    } else if (alert.status === "sending") {
+      statusLine = `${cond} 도달! 텔레그램 전송 중…`;
+    } else if (alert.status === "sent") {
+      statusLine = `✅ 발송 완료 (${cond}, ${new Date(alert.at ?? 0).toLocaleTimeString("ko-KR", { hour12: false })})`;
+      statusColor = "#16a34a";
+    } else {
+      statusLine = `❌ 전송 실패: ${alert.msg ?? "알 수 없는 오류"} — 해제 후 다시 설정하세요.`;
+      statusColor = "#dc2626";
+    }
+  }
+
+  const btn: React.CSSProperties = { padding: "8px 14px", borderRadius: 8, border: "1px solid #d1d5db", background: "#fff", cursor: "pointer" };
+
+  return (
+    <div style={{ marginTop: 28, padding: 16, border: "1px solid #e5e7eb", borderRadius: 12 }}>
+      <div style={{ fontWeight: 600, marginBottom: 10 }}>{target?.label ?? "코스닥150 선물"} 가격 알림</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <input
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && arm()}
+          inputMode="decimal"
+          placeholder={quote ? `목표가 (현재 ${fmt(quote.price, d)})` : "목표가"}
+          style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid #d1d5db", minWidth: 200 }}
+        />
+        <button style={{ ...btn, background: "#111827", color: "#fff", border: "none" }} onClick={arm}>
+          알림 설정
+        </button>
+        {alert && (
+          <button style={btn} onClick={() => setAlert(null)}>
+            알림 해제
+          </button>
+        )}
+        <button style={btn} onClick={test}>
+          테스트 전송
+        </button>
+      </div>
+      <div style={{ marginTop: 10, fontSize: 13, color: statusColor }}>{statusLine}</div>
+      {note && <div style={{ marginTop: 4, fontSize: 12, color: "#6b7280" }}>{note}</div>}
+      <div style={{ marginTop: 8, fontSize: 12, color: "#9ca3af" }}>
+        설정 시점의 현재가보다 높게 입력하면 "이상", 낮게 입력하면 "이하"로 감시하며 한 번만 전송합니다. 이 페이지가 열려 있는 동안만 동작합니다.
+      </div>
+    </div>
+  );
+}
+
 export default function StockTable() {
   const { targets, quotes, status, error } = useQuotes(WATCH);
   const statusText: Record<Status, string> = {
@@ -310,6 +466,7 @@ export default function StockTable() {
         </tbody>
       </table>
       {error && <div style={{ marginTop: 10, fontSize: 12, color: "#dc2626" }}>{error}</div>}
+      <PriceAlert target={targets.find((t) => t.id === "KOSDAQ150")} quote={quotes["KOSDAQ150"]} />
     </div>
   );
 }
