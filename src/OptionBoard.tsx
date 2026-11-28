@@ -19,14 +19,6 @@ interface BoardRow {
   c: Cell | null;
   p: Cell | null;
 }
-interface SyncStatus {
-  running: boolean;
-  total: number;
-  done: number;
-  current: string;
-  errors: string[];
-  aborted: boolean;
-}
 interface Board {
   ym: string;
   asof?: string;
@@ -36,7 +28,6 @@ interface Board {
   index?: number;
   date?: string | null;
   rows: BoardRow[];
-  sync?: SyncStatus;
   at?: number;
 }
 interface MonthInfo {
@@ -110,22 +101,19 @@ function PriceCells({ cell, side }: { cell: Cell | null; side: "c" | "p" }) {
 export default function OptionBoard() {
   const [months, setMonths] = useState<MonthInfo[]>([]);
   const [ym, setYm] = useState("");
-  const [index, setIndex] = useState(0); // 0 = D-0(가장 최근 저장일)
+  const [index, setIndex] = useState(0); // 0 = D-0(그 월물의 가장 최근 저장일)
   const [board, setBoard] = useState<Board | null>(null);
   const [live, setLive] = useState(false);
   const [error, setError] = useState("");
-  const [sync, setSync] = useState<SyncStatus | null>(null);
-  const [reload, setReload] = useState(0);
 
-  // 월물 목록 (reload 값이 바뀔 때마다 다시 조회)
+  // 월물 목록 (수집이 끝났거나 매일 수집된 월물)
   useEffect(() => {
     let stop = false;
     (async () => {
       try {
-        const j = await getJson<{ months: MonthInfo[]; sync: SyncStatus }>("/api/option/months");
+        const j = await getJson<{ months: MonthInfo[] }>("/api/option/months");
         if (stop) return;
         setMonths(j.months);
-        setSync(j.sync);
         setYm((cur) => cur || j.months[0]?.ym || "");
       } catch (e) {
         if (!stop) setError(e instanceof Error ? e.message : String(e));
@@ -134,7 +122,7 @@ export default function OptionBoard() {
     return () => {
       stop = true;
     };
-  }, [reload]);
+  }, []);
 
   // 저장본 불러오기
   useEffect(() => {
@@ -145,7 +133,6 @@ export default function OptionBoard() {
         const j = await getJson<Board>(`/api/option/board?ym=${ym}&d=${index}`);
         if (stop) return;
         setBoard(j);
-        if (j.sync) setSync(j.sync);
         setError("");
       } catch (e) {
         if (!stop) setError(e instanceof Error ? e.message : String(e));
@@ -154,7 +141,7 @@ export default function OptionBoard() {
     return () => {
       stop = true;
     };
-  }, [ym, index, live, reload]);
+  }, [ym, index, live]);
 
   // 실시간(오늘 장중)
   useEffect(() => {
@@ -179,24 +166,6 @@ export default function OptionBoard() {
     };
   }, [ym, live]);
 
-  // 서버가 수집 중이면 5초마다 진행률/데이터 갱신
-  const running = sync?.running ?? false;
-  useEffect(() => {
-    if (!running) return undefined;
-    const id = setInterval(() => setReload((n) => n + 1), 5000);
-    return () => clearInterval(id);
-  }, [running]);
-
-  const startSync = async () => {
-    try {
-      const r = await fetch("/api/option/sync", { method: "POST" });
-      if (!r.ok && r.status !== 409) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? `수집 요청 실패 (${r.status})`);
-      setReload((n) => n + 1);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   const dates = board?.dates ?? [];
   const canOlder = !live && index < dates.length - 1; // <  : 이전 거래일
   const canNewer = !live && index > 0; //                >  : 다음 거래일
@@ -205,31 +174,24 @@ export default function OptionBoard() {
 
   return (
     <div style={{ padding: 24, maxWidth: 980 }}>
-      {/* 월물 선택 + 수집 */}
+      {/* 월물 선택 */}
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 14 }}>
-        {months.map((m) => (
-          <button
-            key={m.ym}
-            onClick={() => {
-              setYm(m.ym);
-              setIndex(0);
-              setBoard(null);
-            }}
-            style={{
-              padding: "6px 14px",
-              borderRadius: 999,
-              border: "1px solid " + (m.ym === ym ? "#111827" : "#d1d5db"),
-              background: m.ym === ym ? "#111827" : "#fff",
-              color: m.ym === ym ? "#fff" : "#111827",
-              cursor: "pointer",
-            }}
-          >
-            {m.ym.slice(0, 4)}.{m.ym.slice(4)}월물
-          </button>
-        ))}
-        <button onClick={startSync} disabled={running} style={{ marginLeft: "auto", padding: "6px 12px", borderRadius: 8, border: "1px solid #d1d5db", background: "#fff", cursor: running ? "default" : "pointer" }}>
-          {running ? "수집 중…" : "지금 수집"}
-        </button>
+        <select
+          value={ym}
+          onChange={(e) => {
+            setYm(e.target.value);
+            setIndex(0);
+            setBoard(null);
+          }}
+          style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid #d1d5db", fontWeight: 600 }}
+        >
+          {months.map((m) => (
+            <option key={m.ym} value={m.ym}>
+              {m.ym.slice(0, 4)}년 {Number(m.ym.slice(4))}월물
+            </option>
+          ))}
+        </select>
+        <span style={{ fontSize: 12, color: "#9ca3af" }}>수집이 끝난 월물이 최신순으로 표시됩니다. 진행 상황은 “수집 현황” 탭에서 확인하세요.</span>
       </div>
 
       {/* 날짜 이동 */}
@@ -256,16 +218,10 @@ export default function OptionBoard() {
       </div>
 
       <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 8 }}>
-        오늘 등가 <b style={{ color: "#111827" }}>{atm !== undefined ? num(atm) : "-"}</b> 기준 행사가
+        등가 <b style={{ color: "#111827" }}>{atm !== undefined ? num(atm) : "-"}</b> 기준 행사가
         {board?.fut ? ` · 근월물 선물 ${num(board.fut)}` : ""}
-        {board?.asof ? ` · 등가 기준일 ${fmtDate(board.asof)}` : ""}
+        {board?.asof ? ` · 기준일 ${fmtDate(board.asof)}` : ""}
       </div>
-
-      {running && sync && (
-        <div style={{ fontSize: 12, color: "#1c6ee0", marginBottom: 8 }}>
-          과거 시세 수집 중 {sync.done}/{sync.total} {sync.current && `(${sync.current})`} — 완료되는 대로 표가 채워집니다.
-        </div>
-      )}
 
       <table style={{ width: "100%", borderCollapse: "collapse" }}>
         <thead>
@@ -302,7 +258,7 @@ export default function OptionBoard() {
           {!board && (
             <tr>
               <td colSpan={9} style={{ ...td, textAlign: "center", color: "#9ca3af", padding: 24 }}>
-                {months.length === 0 ? "월물 정보가 아직 없습니다. 서버가 수집을 시작하면 표시됩니다. (‘지금 수집’ 으로 바로 시작 가능)" : "불러오는 중…"}
+                {months.length === 0 ? "표시할 월물이 아직 없습니다. “수집 현황” 탭에서 5년 수집을 시작하거나, 첫 매일 수집(18:00)이 끝나면 나타납니다." : "불러오는 중…"}
               </td>
             </tr>
           )}
@@ -312,12 +268,7 @@ export default function OptionBoard() {
       <div style={{ marginTop: 8, fontSize: 12, color: "#9ca3af" }}>
         종가 기준이며, 흐리게 보이는 칸은 그날 거래가 없었던 행사가입니다. “-” 는 그 시점에 데이터가 없는 칸(미상장 등)입니다. 전일비는 바로 이전 거래일 종가 대비입니다.
       </div>
-      {(error || (sync?.errors.length ?? 0) > 0) && (
-        <div style={{ marginTop: 8, fontSize: 12, color: "#dc2626" }}>
-          {error || sync?.errors[sync.errors.length - 1]}
-          {sync?.aborted ? " (오류가 반복되어 수집을 중단했습니다)" : ""}
-        </div>
-      )}
+      {error && <div style={{ marginTop: 8, fontSize: 12, color: "#dc2626" }}>{error}</div>}
     </div>
   );
 }

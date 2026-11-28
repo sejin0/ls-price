@@ -1,11 +1,13 @@
 import { useState } from "react";
 import StockTable from "./StockTable";
 import OptionBoard from "./OptionBoard";
+import CollectStatus from "./CollectStatus";
 
-type Tab = "quotes" | "board";
+type Tab = "quotes" | "board" | "collect";
 const TABS: { id: Tab; label: string }[] = [
   { id: "quotes", label: "시세" },
   { id: "board", label: "옵션 월물표" },
+  { id: "collect", label: "수집 현황" },
 ];
 
 export default function Root() {
@@ -36,6 +38,7 @@ export default function Root() {
         <StockTable />
       </div>
       {tab === "board" && <OptionBoard />}
+      {tab === "collect" && <CollectStatus />}
     </div>
   );
 }

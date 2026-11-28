@@ -1,7 +1,7 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { registerHistory } from "./server/history.js";
+import { registerOptionHistory } from "./server/option/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LS_BASE = process.env.LS_BASE || "https://openapi.ls-sec.co.kr:8080";
@@ -26,8 +26,8 @@ if (BASIC_AUTH_USER && BASIC_AUTH_PASS) {
 
 // 2) 토큰 발급 (만료 전까지 캐시해서 재사용) — 브라우저용 라우트와 서버 내부(이력 수집)에서 같이 씁니다.
 let cached = { token: null, exp: 0 };
-async function getToken() {
-  if (!cached.token || Date.now() > cached.exp - 60_000) {
+async function getToken({ force = false } = {}) {
+  if (force || !cached.token || Date.now() > cached.exp - 60_000) {
     const r = await fetch(`${LS_BASE}/oauth2/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -99,7 +99,7 @@ app.post("/api/telegram", express.json(), async (req, res) => {
 });
 
 // 5) 옵션 월물표 이력 (SQLite 저장 + 과거 일봉 수집)
-registerHistory(app, { getToken, lsBase: LS_BASE, enabled: Boolean(LS_APPKEY && LS_APPSECRET) });
+registerOptionHistory(app, { getToken, lsBase: LS_BASE, enabled: Boolean(LS_APPKEY && LS_APPSECRET) });
 
 // 6) Vite 빌드 결과물(정적 파일)
 app.use(express.static(path.join(__dirname, "dist")));
