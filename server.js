@@ -1,9 +1,10 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerHistory } from "./server/history.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LS_BASE = "https://openapi.ls-sec.co.kr:8080";
+const LS_BASE = process.env.LS_BASE || "https://openapi.ls-sec.co.kr:8080";
 const { LS_APPKEY, LS_APPSECRET, BASIC_AUTH_USER, BASIC_AUTH_PASS } = process.env;
 const PORT = process.env.PORT || 3001;
 
@@ -23,29 +24,35 @@ if (BASIC_AUTH_USER && BASIC_AUTH_PASS) {
   console.warn("[warn] BASIC_AUTH_USER/PASS 미설정: 주소를 아는 누구나 접속해 토큰을 받을 수 있습니다.");
 }
 
-// 2) 토큰 발급 (만료 전까지 캐시해서 재사용)
+// 2) 토큰 발급 (만료 전까지 캐시해서 재사용) — 브라우저용 라우트와 서버 내부(이력 수집)에서 같이 씁니다.
 let cached = { token: null, exp: 0 };
+async function getToken() {
+  if (!cached.token || Date.now() > cached.exp - 60_000) {
+    const r = await fetch(`${LS_BASE}/oauth2/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        appkey: LS_APPKEY ?? "",
+        appsecretkey: LS_APPSECRET ?? "",
+        scope: "oob",
+      }),
+    });
+    const j = await r.json();
+    if (!j.access_token) {
+      const err = new Error("토큰 발급 실패");
+      err.detail = j;
+      throw err;
+    }
+    cached = { token: j.access_token, exp: Date.now() + Number(j.expire_in ?? 3600) * 1000 };
+  }
+  return cached.token;
+}
 app.get("/api/ls-token", async (_req, res) => {
   try {
-    if (!cached.token || Date.now() > cached.exp - 60_000) {
-      const r = await fetch(`${LS_BASE}/oauth2/token`, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "client_credentials",
-          appkey: LS_APPKEY ?? "",
-          appsecretkey: LS_APPSECRET ?? "",
-          scope: "oob",
-        }),
-      });
-      const j = await r.json();
-      if (!j.access_token) {
-        return res.status(502).json({ error: "토큰 발급 실패", detail: j });
-      }
-      cached = { token: j.access_token, exp: Date.now() + Number(j.expire_in ?? 3600) * 1000 };
-    }
-    res.json({ access_token: cached.token });
+    res.json({ access_token: await getToken() });
   } catch (e) {
+    if (e.detail) return res.status(502).json({ error: e.message, detail: e.detail });
     res.status(500).json({ error: String(e) });
   }
 });
@@ -91,7 +98,10 @@ app.post("/api/telegram", express.json(), async (req, res) => {
   }
 });
 
-// 5) Vite 빌드 결과물(정적 파일)
+// 5) 옵션 월물표 이력 (SQLite 저장 + 과거 일봉 수집)
+registerHistory(app, { getToken, lsBase: LS_BASE, enabled: Boolean(LS_APPKEY && LS_APPSECRET) });
+
+// 6) Vite 빌드 결과물(정적 파일)
 app.use(express.static(path.join(__dirname, "dist")));
 
 app.listen(PORT, "0.0.0.0", () => console.log(`server on :${PORT}`));

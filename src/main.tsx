@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import App from "./StockTable";
+import Root from "./Root";
 
 console.log("main.tsx 로드됨");
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(<Root />);
