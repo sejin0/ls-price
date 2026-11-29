@@ -35,6 +35,14 @@ LS 에는 "과거 날짜의 전체 종목" 을 주는 TR 이 없습니다(`t2301
 그 월물의 마지막 저장일에서 **외가격 종목(콜: 지수보다 높은 행사가, 풋: 낮은 행사가, 등가 ±2칸 제외)** 의 0.01 비율을 계산해
 `EXPIRY_CHECK_MIN_RATIO`(기본 90%) 미만이면 수집 현황에 ⚠ 경고를 표시합니다. 만기일 계산이나 `t8427` 의 날짜 해석이 틀렸을 때 바로 드러납니다.
 
+## Railway 배포 체크리스트
+- **Node 22 이상 필수** (`better-sqlite3` 13.x 요구). `package.json` 의 `engines` 와 `.nvmrc` 로 고정했고, 그래도 낮은 버전이 잡히면 Variables 에 `NIXPACKS_NODE_VERSION=22` 를 추가하세요.
+- **Volume 을 `/data` 에 마운트하고 `DATA_DIR=/data`** 를 설정 (없으면 재배포 때마다 DB 초기화).
+- Settings → Healthcheck Path 는 **`/healthz`** (인증 없이 200). `BASIC_AUTH` 를 쓰면 `/` 는 401 이라 헬스체크가 실패합니다.
+- 옵션 이력 기능(SQLite)이 시작에 실패해도 서버는 죽지 않고, 시세 화면은 계속 동작하며 `/api/option/*` 만 503 으로 응답합니다(원인은 Deploy Logs 의 `[option]` 줄).
+- 재배포(SIGTERM)는 정상 종료(코드 0)로 처리하고, 수집 중이던 작업은 시작 5초 뒤 자동으로 이어서 진행합니다.
+- Deploy Logs 에서 `[mem] rss=…MB` (10분마다)로 메모리 추이를 볼 수 있습니다.
+
 ## 환경변수
 | 이름 | 기본값 | 설명 |
 |---|---|---|

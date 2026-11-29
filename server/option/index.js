@@ -198,11 +198,18 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
 
   // ───────── 스케줄러: 1분마다 확인 ─────────
   if (enabled) {
+    const safeTick = () => daily.tick().catch((e) => console.error("[daily] tick 오류:", errMsg(e)));
     setTimeout(() => {
-      backfill.resumeIfNeeded();
-      void daily.tick();
+      try {
+        backfill.resumeIfNeeded();
+      } catch (e) {
+        console.error("[backfill] 자동 재개 실패:", errMsg(e));
+      }
+      void safeTick();
     }, 5000);
-    setInterval(() => void daily.tick(), 60 * 1000);
+    setInterval(safeTick, 60 * 1000);
+    // 메모리 추이 로그(OOM 의심 시 Railway 로그에서 확인): 10분마다
+    setInterval(() => console.log(`[mem] rss=${Math.round(process.memoryUsage().rss / 1048576)}MB heap=${Math.round(process.memoryUsage().heapUsed / 1048576)}MB`), 10 * 60 * 1000).unref();
   } else {
     console.warn("[warn] LS_APPKEY/LS_APPSECRET 미설정: 옵션 이력 수집이 꺼져 있습니다.");
   }

@@ -248,7 +248,7 @@ export function createBackfill({ ls, store }) {
     store.setMeta("backfill_years", n);
     store.ensureMonths(candidateMonths(n));
     store.resetRetryable(); // 부분 완료/중단된 월물은 다시 대상으로 (이미 받은 종목은 건너뜀)
-    void run();
+    run().catch((e) => console.error("[backfill] 예기치 못한 오류:", e instanceof Error ? e.message : e));
     return { ok: true };
   }
 
