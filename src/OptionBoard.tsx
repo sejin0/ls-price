@@ -18,6 +18,8 @@ interface BoardRow {
   strike: number;
   c: Cell | null;
   p: Cell | null;
+  newC?: boolean; // 이날 신규 상장
+  newP?: boolean;
 }
 interface Board {
   ym: string;
@@ -27,6 +29,8 @@ interface Board {
   dates?: string[];
   index?: number;
   date?: string | null;
+  strikeCount?: number;
+  newCount?: number;
   rows: BoardRow[];
   at?: number;
 }
@@ -104,6 +108,7 @@ export default function OptionBoard() {
   const [index, setIndex] = useState(0); // 0 = D-0(그 월물의 가장 최근 저장일)
   const [board, setBoard] = useState<Board | null>(null);
   const [live, setLive] = useState(false);
+  const [range, setRange] = useState(0); // 0 = 그날 상장된 행사가 전체, N = 등가 위/아래 N개
   const [error, setError] = useState("");
 
   // 월물 목록 (수집이 끝났거나 매일 수집된 월물)
@@ -170,6 +175,15 @@ export default function OptionBoard() {
   const canOlder = !live && index < dates.length - 1; // <  : 이전 거래일
   const canNewer = !live && index > 0; //                >  : 다음 거래일
   const atm = board?.atm;
+  const allRows = board?.rows ?? [];
+  const rows = (() => {
+    if (range === 0 || atm === undefined || allRows.length === 0) return allRows;
+    let ai = 0;
+    allRows.forEach((r, i) => {
+      if (Math.abs(r.strike - atm) < Math.abs(allRows[ai].strike - atm)) ai = i;
+    });
+    return allRows.slice(Math.max(0, ai - range), ai + range + 1);
+  })();
   const dateLabel = live ? "실시간 (오늘 장중)" : board?.date ? `${fmtDate(board.date)}  ·  D-${index}` : "저장된 날짜 없음";
 
   return (
@@ -217,10 +231,27 @@ export default function OptionBoard() {
         </label>
       </div>
 
-      <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 8 }}>
-        등가 <b style={{ color: "#111827" }}>{atm !== undefined ? num(atm) : "-"}</b> 기준 행사가
-        {board?.fut ? ` · 근월물 선물 ${num(board.fut)}` : ""}
-        {board?.asof ? ` · 기준일 ${fmtDate(board.asof)}` : ""}
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", fontSize: 12, color: "#6b7280", marginBottom: 8 }}>
+        <span>
+          등가 <b style={{ color: "#111827" }}>{atm !== undefined ? num(atm) : "-"}</b>
+          {board?.fut ? ` · 근월물 선물 ${num(board.fut)}` : ""}
+          {board?.asof ? ` · 등가 기준일 ${fmtDate(board.asof)}` : ""}
+        </span>
+        {board?.strikeCount !== undefined && (
+          <span>
+            이날 상장 행사가 <b style={{ color: "#111827" }}>{board.strikeCount}개</b>
+            {(board.newCount ?? 0) > 0 && <b style={{ color: "#7c3aed" }}> · 신규 상장 {board.newCount}종목</b>}
+          </span>
+        )}
+        <label style={{ marginLeft: "auto" }}>
+          표시 범위{" "}
+          <select value={range} onChange={(e) => setRange(Number(e.target.value))} style={{ padding: "3px 6px", borderRadius: 6, border: "1px solid #d1d5db" }}>
+            <option value={0}>그날 상장 전체</option>
+            <option value={10}>등가 ±10개</option>
+            <option value={20}>등가 ±20개</option>
+            <option value={40}>등가 ±40개</option>
+          </select>
+        </label>
       </div>
 
       <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -241,7 +272,7 @@ export default function OptionBoard() {
           </tr>
         </thead>
         <tbody>
-          {(board?.rows ?? []).map((r) => {
+          {rows.map((r) => {
             const isAtm = atm !== undefined && r.strike === atm;
             const bg = isAtm ? "#fef9c3" : "transparent";
             return (
@@ -250,6 +281,13 @@ export default function OptionBoard() {
                 <td style={{ ...td, textAlign: "center", fontWeight: 700, background: isAtm ? "#fde68a" : "#f9fafb" }}>
                   {num(r.strike)}
                   {isAtm && <div style={{ fontSize: 10, color: "#92400e" }}>ATM</div>}
+                  {(r.newC || r.newP) && (
+                    <div style={{ fontSize: 10, color: "#7c3aed", fontWeight: 600 }} title="이날 처음 상장된 종목">
+                      신규 {r.newC ? "콜" : ""}
+                      {r.newC && r.newP ? "·" : ""}
+                      {r.newP ? "풋" : ""}
+                    </div>
+                  )}
                 </td>
                 <PriceCells cell={r.p} side="p" />
               </tr>
@@ -266,7 +304,7 @@ export default function OptionBoard() {
       </table>
 
       <div style={{ marginTop: 8, fontSize: 12, color: "#9ca3af" }}>
-        종가 기준이며, 흐리게 보이는 칸은 그날 거래가 없었던 행사가입니다. “-” 는 그 시점에 데이터가 없는 칸(미상장 등)입니다. 전일비는 바로 이전 거래일 종가 대비입니다.
+        종가 기준이며, 행 목록은 선택한 날짜에 상장돼 있던 모든 행사가이고, 그날 처음 상장된 종목은 “신규”로 표시됩니다. 흐리게 보이는 칸은 그날 거래가 없었던 행사가입니다. 전일비는 바로 이전 거래일 종가 대비입니다.
       </div>
       {error && <div style={{ marginTop: 8, fontSize: 12, color: "#dc2626" }}>{error}</div>}
     </div>

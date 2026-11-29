@@ -56,3 +56,15 @@ export function nextRunAt(ms, dailyMin) {
   }
   return null;
 }
+
+// 그 달의 둘째 목요일(YYYYMMDD) — 코스피200 옵션 최종거래일의 기준일
+export function secondThursday(ym) {
+  const y = Number(ym.slice(0, 4));
+  const m = Number(ym.slice(4)) - 1;
+  let n = 0;
+  for (let d = 1; d <= 14; d++) {
+    const dt = new Date(Date.UTC(y, m, d));
+    if (dt.getUTCDay() === 4 && ++n === 2) return `${y}${pad(m + 1)}${pad(d)}`;
+  }
+  return `${y}${pad(m + 1)}14`;
+}

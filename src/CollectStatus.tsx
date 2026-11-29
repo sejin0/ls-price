@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
  *  - 매일 자동 수집: 다음 실행 예정, 최근 실행 결과
  */
 
-type MonthStatus = "pending" | "running" | "done" | "nodata" | "partial";
+type MonthStatus = "pending" | "running" | "done" | "nodata" | "partial" | "warn"; // warn: 완료지만 만기일 검증 경고
 interface MonthRow {
   ym: string;
   status: MonthStatus;
@@ -29,6 +29,7 @@ interface Backfill {
   index: { code: string; count: number; from: string | null; to: string | null };
   errors: string[];
   notes: string[];
+  warnings: string[];
   months: MonthRow[];
 }
 interface Run {
@@ -69,6 +70,7 @@ const CHIP: Record<MonthStatus, { bg: string; fg: string; mark: string; label: s
   done: { bg: "#dcfce7", fg: "#166534", mark: "✓", label: "완료" },
   running: { bg: "#dbeafe", fg: "#1d4ed8", mark: "…", label: "수집 중" },
   partial: { bg: "#fef3c7", fg: "#92400e", mark: "!", label: "일부 오류" },
+  warn: { bg: "#ffedd5", fg: "#9a3412", mark: "⚠", label: "확인 필요" },
   nodata: { bg: "#f3f4f6", fg: "#9ca3af", mark: "–", label: "데이터 없음" },
   pending: { bg: "#fff", fg: "#9ca3af", mark: "", label: "대기" },
 };
@@ -197,7 +199,8 @@ export default function CollectStatus() {
               const ym = `${y}${String(i + 1).padStart(2, "0")}`;
               const m = byYear.get(y)?.find((x) => x.ym === ym);
               if (!m) return <div key={ym} style={{ width: 62, height: 30 }} />;
-              const c = CHIP[m.status];
+              const view: MonthStatus = m.status === "done" && m.note?.startsWith("경고") ? "warn" : m.status;
+              const c = CHIP[view];
               const tip = `${monthText(ym)} ${c.label}${m.strikes ? ` · 행사가 ${m.strikes}개 · ${m.rows.toLocaleString("ko-KR")}행` : ""}${m.note ? ` · ${m.note}` : ""}`;
               return (
                 <div
@@ -211,12 +214,19 @@ export default function CollectStatus() {
             })}
           </div>
         ))}
-        <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 8 }}>✓ 완료 · … 수집 중 · ! 일부 오류 · – 데이터 없음(LS에 없거나 상장 전) · 점선 대기. 칸에 마우스를 올리면 상세가 보입니다.</div>
+        <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 8 }}>✓ 완료 · … 수집 중 · ! 일부 오류 · ⚠ 만기일 검증 경고 · – 데이터 없음(LS에 없거나 상장 전) · 점선 대기. 칸에 마우스를 올리면 상세가 보입니다.</div>
 
         <div style={{ fontSize: 12, color: "#6b7280", marginTop: 10 }}>
           KOSPI200 지수(업종코드 {bf.index.code}): {bf.index.count.toLocaleString("ko-KR")}일
           {bf.index.from && bf.index.to ? ` (${fmtYmd(bf.index.from)} ~ ${fmtYmd(bf.index.to)})` : " — 수집 시작 시 함께 받습니다"}
         </div>
+        {bf.warnings.length > 0 && (
+          <div style={{ fontSize: 12, color: "#9a3412", background: "#fff7ed", border: "1px solid #fed7aa", borderRadius: 8, padding: "8px 10px", marginTop: 8 }}>
+            {bf.warnings.map((w, i) => (
+              <div key={i}>⚠ {w}</div>
+            ))}
+          </div>
+        )}
         {bf.notes.length > 0 && <div style={{ fontSize: 12, color: "#9ca3af", marginTop: 4 }}>LS 빈 응답 메시지: {bf.notes.join(" / ")}</div>}
         {bf.errors.length > 0 && (
           <div style={{ fontSize: 12, color: "#dc2626", marginTop: 6 }}>

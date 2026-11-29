@@ -2,7 +2,10 @@
 //   node server/mock-ls.mjs                       (포트 4010)
 //   LS_BASE=http://localhost:4010 LS_APPKEY=x LS_APPSECRET=y npm run server
 // 실제 LS 와 다른 점: 가격은 가짜 수식, 상장 행사가는 5 단위만, 월물 상장 기간은 만기 100일 전부터.
-// 환경변수: MOCK_HOLIDAY=1 (전광판 거래량 0), MOCK_NODATA_BEFORE=202203 (그 이전 월물은 데이터 없음)
+// 환경변수: MOCK_HOLIDAY=1 (전광판 거래량 0), MOCK_NODATA_BEFORE=202203 (그 이전 월물은 데이터 없음),
+//          MOCK_HOLIDAY_DATES=20260611 (휴장일 → 그 달 만기는 직전 거래일), MOCK_BLANK_QUIRK=1 (날짜를 비우면 최신이 아닌 오래된 구간을 돌려줌),
+//          MOCK_SHIFT_END=1 (만기 지난 월물 데이터가 만기일 6거래일 전에서 끊김),
+//          MOCK_NO_CONVERGE=1 (만기일에 외가격이 0.01로 수렴하지 않음 → 만기일 검증 경고 시험)
 import http from "node:http";
 
 const PAGE = 20;
@@ -11,7 +14,8 @@ const DAY = 86400000;
 
 const fmt = (ms) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
 const toMs = (d) => Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8));
-const isWeekday = (d) => ![0, 6].includes(new Date(toMs(d)).getUTCDay());
+const HOLIDAYS = new Set((process.env.MOCK_HOLIDAY_DATES ?? "20260611").split(",").filter(Boolean));
+const isWeekday = (d) => ![0, 6].includes(new Date(toMs(d)).getUTCDay()) && !HOLIDAYS.has(d);
 const TODAY = fmt(Date.now());
 
 // 최근 8년 평일(최신순)
@@ -19,14 +23,21 @@ const allDates = [];
 for (let ms = toMs(TODAY); allDates.length < 8 * 262; ms -= DAY) if (isWeekday(fmt(ms))) allDates.push(fmt(ms));
 
 const idxClose = (d) => Math.round((380 + 35 * Math.sin(toMs(d) / DAY / 70)) * 100) / 100;
+// 둘째 목요일, 휴장이면 직전 거래일
 const expiryOf = (ym) => {
-  let ms = Date.UTC(+ym.slice(0, 4), +ym.slice(4) - 1, 12);
+  let ms = Date.UTC(+ym.slice(0, 4), +ym.slice(4) - 1, 1);
+  let n = 0;
+  while (true) {
+    if (new Date(ms).getUTCDay() === 4 && ++n === 2) break;
+    ms += DAY;
+  }
   while (!isWeekday(fmt(ms))) ms -= DAY;
   return fmt(ms);
 };
-const price = (cp, k, d) => {
+const price = (cp, k, d, exp) => {
   const spot = idxClose(d);
   const intr = cp === "C" ? Math.max(spot - k, 0) : Math.max(k - spot, 0);
+  if (exp && d === exp && !process.env.MOCK_NO_CONVERGE) return Math.max(Math.round(intr * 100) / 100, 0.01); // 만기일: 외가격은 0.01 로 수렴
   return Math.round((intr + 1.5 + Math.abs(spot - k) * 0.03) * 100) / 100;
 };
 
@@ -40,8 +51,15 @@ function monthInfo(ym) {
   const center = Math.round(idxClose(last) / 5) * 5;
   const strikes = [];
   for (let k = center - 30; k <= center + 30; k += 5) strikes.push(k);
-  return { exp, listed, last, strikes, dates: allDates.filter((d) => d >= listed && d <= last) };
+  let dates = allDates.filter((d) => d >= listed && d <= last);
+  if (process.env.MOCK_SHIFT_END && exp < TODAY) dates = dates.slice(6);
+  return { exp, listed, last, strikes, center, dates };
 }
+// 변동이 커지면 바깥 행사가가 나중에 신규 상장되는 상황: 중심에서 15 넘게 먼 행사가는 거리에 비례해 늦게 상장
+const datesFor = (info, k) => {
+  const lag = Math.max(0, Math.round((Math.abs(k - info.center) - 15) * 2));
+  return lag ? info.dates.slice(0, Math.max(0, info.dates.length - lag)) : info.dates;
+};
 
 const stats = {};
 http
@@ -89,18 +107,30 @@ http
         const info = monthInfo(ym);
         if (!info || !info.strikes.includes(Number(b.actprice))) return send({ rsp_cd: "00000", rsp_msg: "조회된 데이터가 없습니다.", t8427OutBlock: {}, t8427OutBlock1: [] });
         const cp = b.cp_gbn === "2" ? "C" : "P";
+        const dates = datesFor(info, Number(b.actprice));
         const cur = String(b.date).trim();
-        const start = cur ? Math.max(0, info.dates.indexOf(cur)) : 0; // 커서 날짜부터 포함(중복 1행): 실제 LS 동작을 모를 때의 보수적 가정
-        const slice = info.dates.slice(start, start + PAGE);
-        const more = start + PAGE < info.dates.length;
+        stats[cur ? "t8427_dated" : "t8427_blank"] = (stats[cur ? "t8427_dated" : "t8427_blank"] ?? 0) + 1;
+        // 날짜 지정 시: 그 날짜(포함)부터 과거로. 비우면 최신부터(MOCK_BLANK_QUIRK=1 이면 40행 오래된 구간부터)
+        const quirkStart = process.env.MOCK_BLANK_QUIRK ? Math.min(40, Math.max(0, dates.length - 1)) : 0;
+        const start = cur ? Math.max(0, dates.findIndex((d) => d <= cur)) : quirkStart; // 커서 날짜부터 포함(중복 1행): 실제 LS 동작을 모를 때의 보수적 가정
+        const slice = dates.slice(start, start + PAGE);
+        const more = start + PAGE < dates.length;
         const rows = slice.map((d) => {
-          const p = String(price(cp, b.actprice, d));
+          const p = String(price(cp, b.actprice, d, info.exp));
           return { date: d, time: "", open: p, high: p, low: p, close: p, sign: "3", change: "0.00", diff: "0.01", volume: 10, openyak: 1000, value: "1" };
         });
         return send(
           { rsp_cd: "00000", rsp_msg: "정상적으로 조회가 완료되었습니다.", t8427OutBlock: { focode: "X", date: more ? slice[slice.length - 1] : "", time: "" }, t8427OutBlock1: rows },
           { tr_cont: more ? "Y" : "N", tr_cont_key: "k" },
         );
+      }
+      if (tr === "t8433") {
+        const out = [];
+        for (const ym of ["202612", "202701", "202702"]) {
+          const info = monthInfo(ym);
+          if (info) for (const k of info.strikes) for (const cp of ["C", "P"]) out.push({ hname: `${cp} ${ym} ${k.toFixed(1)}`, shcode: `${cp === "C" ? 2 : 3}01W${String(k).replace(".", "")}`, expcode: "KR4X", recprice: 1 });
+        }
+        return send({ rsp_cd: "00000", rsp_msg: "정상", t8433OutBlock: out });
       }
       send({ rsp_cd: "99999", rsp_msg: "unknown tr " + tr });
     });

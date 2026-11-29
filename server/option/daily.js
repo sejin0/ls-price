@@ -5,13 +5,13 @@
 //  - 전 종목 거래량이 0 이면 휴장일로 보고 저장하지 않습니다.
 
 import { addDays, addMonths, isWeekday, lastExpectedSession, minutesKst, nextRunAt, nowMs, sessionInfo, ymdKst } from "./util.js";
-import { boardToDailyRows, fetchBoard, fetchSeries, pickAround } from "./series.js";
+import { boardToDailyRows, fetchBoard, fetchSeries } from "./series.js";
 
 const MONTHS_AHEAD = 8;
 const RETRY_GAP_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 12;
 
-export function createDaily({ ls, store, strikesEachSide, enabled }) {
+export function createDaily({ ls, store, enabled }) {
   const [hh, mm] = (process.env.DAILY_AT || "18:00").split(":").map(Number);
   const dailyMin = (hh || 18) * 60 + (mm || 0);
 
@@ -47,7 +47,7 @@ export function createDaily({ ls, store, strikesEachSide, enabled }) {
       const list = boardToDailyRows(b, date);
       store.upsertMany(list);
       rows += list.length;
-      store.saveBoard(b.ym, b.atm, pickAround(b.strikes, b.atm, strikesEachSide), b.fut, date);
+      store.saveBoard(b.ym, b.atm, b.strikes, b.fut, date);
     }
     store.setRun({ date, status: "ok", months: boards.map((b) => b.ym).join(","), rows });
     return { status: "ok", rows };
@@ -72,7 +72,7 @@ export function createDaily({ ls, store, strikesEachSide, enabled }) {
           }
         }
       }
-      store.saveBoard(b.ym, b.atm, pickAround(b.strikes, b.atm, strikesEachSide), b.fut, store.maxDateOfMonth(b.ym) ?? ymdKst(nowMs()));
+      store.saveBoard(b.ym, b.atm, b.strikes, b.fut, store.maxDateOfMonth(b.ym) ?? ymdKst(nowMs()));
     }
     for (const d of dates) store.setRun({ date: d, status: "catchup", months: boards.map((b) => b.ym).join(","), rows, note: "서버 중단 구간 보충" });
     return rows;

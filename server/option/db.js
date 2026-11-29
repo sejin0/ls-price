@@ -98,8 +98,11 @@ export function openStore(dataDir) {
     getMeta: db.prepare(`SELECT value FROM meta WHERE key=?`),
     setMeta: db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value`),
 
-    dates: db.prepare(`SELECT DISTINCT date FROM daily WHERE ym=? AND strike BETWEEN ? AND ? ORDER BY date DESC LIMIT ?`),
-    cells: db.prepare(`SELECT cp, strike, date, close, volume, openyak FROM daily WHERE ym=? AND date IN (?, ?) AND strike BETWEEN ? AND ?`),
+    // 월물표 화면: 한 월물의 거래일 목록 / 특정 날짜(+직전일)의 모든 행 / 종목별 최초 날짜(=상장일)
+    datesOfMonth: db.prepare(`SELECT DISTINCT date FROM daily WHERE ym=? ORDER BY date DESC LIMIT ?`),
+    rowsOnDates: db.prepare(`SELECT cp, strike, date, close, volume, openyak FROM daily WHERE ym=? AND date IN (?, ?)`),
+    rowsOn: db.prepare(`SELECT cp, strike, close FROM daily WHERE ym=? AND date=?`),
+    firstDates: db.prepare(`SELECT cp, strike, MIN(date) AS first FROM daily WHERE ym=? GROUP BY cp, strike`),
   };
 
   const upsertMany = db.transaction((rows) => rows.forEach((r) => st.upsert.run(r)));
@@ -115,8 +118,10 @@ export function openStore(dataDir) {
     strikeCount: (ym) => st.strikeCount.get(ym).n,
     strikesOf: (ym) => st.strikesOf.all(ym).map((r) => r.strike),
     maxDateOfMonth: (ym) => st.maxDateOfMonth.get(ym)?.d ?? null,
-    dates: (ym, lo, hi, limit) => st.dates.all(ym, lo, hi, limit).map((r) => r.date),
-    cells: (ym, d1, d2, lo, hi) => st.cells.all(ym, d1, d2, lo, hi),
+    datesOfMonth: (ym, limit) => st.datesOfMonth.all(ym, limit).map((r) => r.date),
+    rowsOnDates: (ym, d1, d2) => st.rowsOnDates.all(ym, d1, d2),
+    firstDates: (ym) => st.firstDates.all(ym),
+    rowsOn: (ym, date) => st.rowsOn.all(ym, date),
     // series
     seriesState: (ym, cp, strike) => st.seriesState.get(ym, cp, strike),
     setSeriesState: (ym, cp, strike, rows, error) => st.setSeriesState.run(ym, cp, strike, Date.now(), rows, error),

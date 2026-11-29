@@ -1,4 +1,6 @@
 // LS TR 호출 + 응답 파싱 (저장은 store 가 담당)
+import { secondThursday } from "./util.js";
+
 const MARKET = "/futureoption/market-data";
 const INDEX_CHART = "/indtp/chart";
 const MAX_PAGES = 25; // 종목 하나당 연속조회 상한 (한 번에 20건 → 500건)
@@ -25,12 +27,24 @@ export const t8427Body = (ym, cp, strike, cursor = { date: " ", time: " " }) => 
 });
 
 /**
- * 한 종목의 일봉을 최신 → 과거 순으로 이어받아 저장합니다.
- * stopAt 이 있으면 그 날짜(이미 저장된 가장 최근 날짜)에 도달하는 페이지에서 멈춥니다.
- * 반환: { rows: 저장한 행 수, msg: 첫 응답이 비었을 때 LS 메시지 }
+ * 월물의 만기일(YYYYMMDD). 둘째 목요일이며, 휴장이면 직전 거래일(지수 일봉의 거래일 목록으로 판단).
+ * 아직 만기 전이면 null (이 경우 '가장 최근'부터 조회).
  */
-export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null }) {
-  let cursor = { date: " ", time: " " };
+export function expiryDateFor(store, ym, todayYmd) {
+  const nominal = secondThursday(ym);
+  if (nominal >= todayYmd) return null;
+  return store.indexOnOrBefore(nominal)?.date ?? nominal;
+}
+
+/**
+ * 한 종목의 일봉을 startDate(없으면 가장 최근)부터 과거 방향으로 이어받아 저장합니다.
+ *  - stopAt : 이미 저장된 가장 최근 날짜에 도달하는 페이지에서 멈춤 (매일 보충용)
+ *  - maxRows: 이 행 수 이상 받으면 멈춤 (0 = 상장일까지 전부). 만기일 기준 약 50거래일만 필요할 때 사용
+ * 반환: { rows: 저장한 행 수, msg: 첫 응답이 비었을 때 LS 메시지, newest: 첫 페이지에서 가장 최근 날짜 }
+ */
+export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, startDate = null, maxRows = 0 }) {
+  let cursor = { date: startDate ?? " ", time: " " };
+  let newest = null;
   let cont = "N";
   let contKey = "";
   const seen = new Set();
@@ -62,7 +76,10 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null }) 
     store.upsertMany(rows);
     total += rows.length;
 
-    const oldest = rows.map((r) => r.date).sort()[0];
+    const sorted = rows.map((r) => r.date).sort();
+    if (page === 0) newest = sorted[sorted.length - 1];
+    const oldest = sorted[0];
+    if (maxRows && total >= maxRows) break;
     if (stopAt && oldest <= stopAt) break;
     if (trCont === "N") break;
     const ob = json.t8427OutBlock ?? {};
@@ -75,7 +92,7 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null }) 
     cont = "Y";
     contKey = trContKey;
   }
-  return { rows: total, msg };
+  return { rows: total, msg, newest };
 }
 
 // ───────── t2301: 옵션 전광판 (한 월물의 모든 행사가를 한 번에) ─────────
@@ -111,12 +128,6 @@ export async function fetchBoard(ls, ym) {
 }
 
 export const nearest = (sorted, v) => sorted.reduce((b, s) => (Math.abs(s - v) < Math.abs(b - v) ? s : b), sorted[0]);
-
-// 등가 위/아래 n개 행사가만 골라 화면용 범위로
-export function pickAround(sorted, atm, n) {
-  const i = sorted.indexOf(nearest(sorted, atm));
-  return sorted.slice(Math.max(0, i - n), i + n + 1);
-}
 
 // t2301 한 행 → daily 행 (장 마감 후 값이 그날 종가)
 export function boardToDailyRows(b, date) {
