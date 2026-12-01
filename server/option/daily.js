@@ -1,13 +1,17 @@
 // 매일 장 마감 후(기본 18:00 KST) 그날 종가를 모으는 작업.
 //
 //  - t2301(옵션 전광판)은 한 번 호출로 한 월물의 모든 행사가가 오므로, 월물당 1회 호출이면 끝납니다.
+//  - **그날의 KOSPI200 지수 일봉(t8429)도 함께 적재합니다.** 지수를 backfill 에만 맡기면
+//    "옵션 가격은 있는데 그날 지수가 없는" 날이 생겨 시뮬레이터·등가 계산이 어긋납니다.
 //  - 서버가 꺼져 있어 놓친 날이 있으면, 상장 중인 월물에 한해 t8427 로 부족한 구간만 보충합니다.
+//    (시작일·종료일을 명시적으로 넘겨 "날짜를 비우면 최신" 동작에 의존하지 않습니다)
 //  - 전 종목 거래량이 0 이면 휴장일로 보고 저장하지 않습니다.
 
 import { addDays, addMonths, isWeekday, lastExpectedSession, minutesKst, nextRunAt, nowMs, sessionInfo, ymdKst } from "./util.js";
-import { boardToDailyRows, fetchBoard, fetchSeries } from "./series.js";
+import { boardToDailyRows, fetchBoard, fetchIndexDaily, fetchSeries } from "./series.js";
 
-const MONTHS_AHEAD = 8;
+const MONTHS_AHEAD = Number(process.env.DAILY_MONTHS_AHEAD || 8);
+const INDEX_CODE = process.env.INDEX_CODE || "101";
 const RETRY_GAP_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 12;
 
@@ -15,13 +19,22 @@ export function createDaily({ ls, store, enabled }) {
   const [hh, mm] = (process.env.DAILY_AT || "18:00").split(":").map(Number);
   const dailyMin = (hh || 18) * 60 + (mm || 0);
 
-  const st = { running: false, kind: "", lastError: "", attemptDate: "", attempts: 0, lastTryAt: 0, current: "", catchAttempts: 0 };
+  const st = { running: false, kind: "", lastError: "", attemptDate: "", attempts: 0, lastTryAt: 0, current: "", catchAttempts: 0, indexRows: 0 };
 
   const candidateMonths = () => {
     if (process.env.OPTION_MONTHS) return process.env.OPTION_MONTHS.split(",").map((s) => s.trim()).filter(Boolean);
     const cur = ymdKst(nowMs()).slice(0, 6);
     return Array.from({ length: MONTHS_AHEAD }, (_, i) => addMonths(cur, i));
   };
+
+  /** 지수 일봉을 최근 구간만 채웁니다 (이미 있는 날짜는 덮어쓰기만). */
+  async function refreshIndex() {
+    st.current = "KOSPI200 지수 일봉";
+    const needFrom = addDays(ymdKst(nowMs()), -20); // 최근 20일만 확인
+    const n = await fetchIndexDaily(ls, store, { code: INDEX_CODE, needFrom });
+    st.indexRows = n;
+    return n;
+  }
 
   async function activeBoards() {
     const boards = [];
@@ -35,6 +48,12 @@ export function createDaily({ ls, store, enabled }) {
 
   // 오늘(세션 날짜) 종가 스냅샷
   async function runSnapshot(date) {
+    // 지수를 먼저 채워 둡니다 — 옵션 가격과 같은 날짜의 지수가 없으면 등가·IV 계산이 어긋납니다.
+    try {
+      await refreshIndex();
+    } catch (e) {
+      console.error("[daily] 지수 적재 실패(옵션 수집은 계속):", e instanceof Error ? e.message : e);
+    }
     const boards = await activeBoards();
     if (boards.length === 0) throw new Error("상장 중인 월물표를 조회하지 못했습니다");
     const totalVolume = boards.reduce((s, b) => s + [...b.calls, ...b.puts].reduce((a, r) => a + (Number(r.volume) || 0), 0), 0);
@@ -49,22 +68,31 @@ export function createDaily({ ls, store, enabled }) {
       rows += list.length;
       store.saveBoard(b.ym, b.atm, b.strikes, b.fut, date);
     }
-    store.setRun({ date, status: "ok", months: boards.map((b) => b.ym).join(","), rows });
+    store.setRun({ date, status: "ok", months: boards.map((b) => b.ym).join(","), rows, note: st.indexRows > 0 ? `지수 ${st.indexRows}행 갱신` : null });
     return { status: "ok", rows };
   }
 
   // 놓친 날 보충: 상장 중인 월물의 알려진 행사가마다 저장된 마지막 날짜 이후만 이어받기
   async function catchUp(dates) {
+    try {
+      await refreshIndex();
+    } catch (e) {
+      console.error("[daily] 지수 적재 실패(보충은 계속):", e instanceof Error ? e.message : e);
+    }
     const boards = await activeBoards();
+    const lastMissed = [...dates].sort().pop();
     let consecErr = 0;
     let rows = 0;
     for (const b of boards) {
       const strikes = [...new Set([...b.strikes, ...store.strikesOf(b.ym)])].sort((a, c) => a - c);
       for (const strike of strikes) {
         for (const cp of ["C", "P"]) {
+          const stopAt = store.maxDate(b.ym, cp, strike);
           st.current = `보충 ${b.ym} ${cp === "C" ? "콜" : "풋"} ${strike}`;
           try {
-            const r = await fetchSeries(ls, store, { ym: b.ym, cp, strike, stopAt: store.maxDate(b.ym, cp, strike) });
+            // 시작일(놓친 마지막 날)과 멈출 날짜(이미 저장된 최신일)를 명시적으로 넘깁니다.
+            // 날짜를 비우면 LS 가 최신부터 주는데, 그 동작에 의존하면 조용히 과거 구간이 비게 됩니다.
+            const r = await fetchSeries(ls, store, { ym: b.ym, cp, strike, startDate: lastMissed, stopAt });
             rows += r.rows;
             consecErr = 0;
           } catch (e) {

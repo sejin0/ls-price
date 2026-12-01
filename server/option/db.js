@@ -17,6 +17,15 @@ export function openStore(dataDir) {
     );
     CREATE INDEX IF NOT EXISTS idx_daily_ym_date ON daily (ym, date);
 
+    -- 행사가 탐색 결과 (hit=1 상장됨 / 0 미상장). "어느 행사가를 시도했고 어디까지 갔는지"를
+    -- 전부 남겨서 누락 감사와 중단 후 이어받기를 가능하게 합니다. 수집의 단일 진실 원천입니다.
+    CREATE TABLE IF NOT EXISTS strike_probe (
+      ym TEXT NOT NULL, cp TEXT NOT NULL, strike REAL NOT NULL,
+      hit INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0, probed_at INTEGER,
+      PRIMARY KEY (ym, cp, strike)
+    );
+    CREATE INDEX IF NOT EXISTS idx_probe_ym ON strike_probe (ym, cp, strike);
+
     -- 종목(월물·콜풋·행사가)별 수집 결과. rows=0 이고 error 없음 → 상장되지 않은 행사가(탐색 중 빈 응답)
     CREATE TABLE IF NOT EXISTS series_state (
       ym TEXT NOT NULL, cp TEXT NOT NULL, strike REAL NOT NULL,
@@ -82,6 +91,27 @@ export function openStore(dataDir) {
     getMonths: db.prepare(`SELECT * FROM backfill_months ORDER BY ym`),
     resetRetryable: db.prepare(`UPDATE backfill_months SET status='pending' WHERE status IN ('partial', 'running')`),
 
+    // 행사가 탐색 기록
+    setProbe: db.prepare(`
+      INSERT INTO strike_probe (ym, cp, strike, hit, rows, probed_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (ym, cp, strike) DO UPDATE SET
+        hit=excluded.hit, rows=excluded.rows, probed_at=excluded.probed_at`),
+    getProbe: db.prepare(`SELECT hit, rows FROM strike_probe WHERE ym=? AND cp=? AND strike=?`),
+    probesOf: db.prepare(`SELECT cp, strike, hit, rows FROM strike_probe WHERE ym=? ORDER BY strike, cp`),
+    probeStats: db.prepare(`
+      SELECT cp, SUM(hit) AS hits, COUNT(*) AS tried,
+             SUM(CASE WHEN hit=1 THEN 1 ELSE 0 END) AS listed
+      FROM strike_probe WHERE ym=? GROUP BY cp`),
+    clearProbes: db.prepare(`DELETE FROM strike_probe WHERE ym=?`),
+
+    // 만기일 이후 행 정리 / 월물 데이터 완전 삭제(재수집용)
+    deleteCellsAfter: db.prepare(`DELETE FROM daily WHERE ym=? AND date > ?`),
+    wipeDaily: db.prepare(`DELETE FROM daily WHERE ym=?`),
+    wipeSeries: db.prepare(`DELETE FROM series_state WHERE ym=?`),
+    wipeBoard: db.prepare(`DELETE FROM boards WHERE ym=?`),
+    dropMonth: db.prepare(`DELETE FROM backfill_months WHERE ym=?`),
+    dropMonthRange: db.prepare(`DELETE FROM backfill_months WHERE ym NOT IN (SELECT value FROM json_each(?))`),
+
     upsertIndex: db.prepare(`INSERT INTO index_daily (date, close) VALUES (@date, @close) ON CONFLICT (date) DO UPDATE SET close=excluded.close`),
     indexRange: db.prepare(`SELECT MIN(date) AS min, MAX(date) AS max, COUNT(*) AS n FROM index_daily`),
     indexOnOrBefore: db.prepare(`SELECT date, close FROM index_daily WHERE date<=? ORDER BY date DESC LIMIT 1`),
@@ -103,6 +133,15 @@ export function openStore(dataDir) {
     rowsOnDates: db.prepare(`SELECT cp, strike, date, close, volume, openyak FROM daily WHERE ym=? AND date IN (?, ?)`),
     rowsOn: db.prepare(`SELECT cp, strike, close FROM daily WHERE ym=? AND date=?`),
     firstDates: db.prepare(`SELECT cp, strike, MIN(date) AS first FROM daily WHERE ym=? GROUP BY cp, strike`),
+    lastDateOfMonth: db.prepare(`SELECT MAX(date) AS d FROM daily WHERE ym=?`),
+    cellOn: db.prepare(`SELECT close, volume FROM daily WHERE ym=? AND cp=? AND strike=? AND date=?`),
+
+    // 시뮬레이터: 최근 N개월 표본
+    rowsForWindow: db.prepare(`
+      SELECT ym, cp, strike, date, close FROM daily
+      WHERE date >= ? AND date <= ? AND close IS NOT NULL`),
+    indexBetween: db.prepare(`SELECT date, close FROM index_daily WHERE date >= ? AND date <= ? ORDER BY date`),
+    indexLatest: db.prepare(`SELECT date, close FROM index_daily ORDER BY date DESC LIMIT 1`),
   };
 
   const upsertMany = db.transaction((rows) => rows.forEach((r) => st.upsert.run(r)));
@@ -122,6 +161,12 @@ export function openStore(dataDir) {
     rowsOnDates: (ym, d1, d2) => st.rowsOnDates.all(ym, d1, d2),
     firstDates: (ym) => st.firstDates.all(ym),
     rowsOn: (ym, date) => st.rowsOn.all(ym, date),
+    lastDateOfMonth: (ym) => st.lastDateOfMonth.get(ym)?.d ?? null,
+    cellOn: (ym, cp, strike, date) => st.cellOn.get(ym, cp, strike, date) ?? null,
+    // 시뮬레이터 표본
+    rowsForWindow: (fromDate, toDate) => st.rowsForWindow.all(fromDate, toDate),
+    indexBetween: (fromDate, toDate) => st.indexBetween.all(fromDate, toDate),
+    indexLatest: () => st.indexLatest.get() ?? null,
     // series
     seriesState: (ym, cp, strike) => st.seriesState.get(ym, cp, strike),
     setSeriesState: (ym, cp, strike, rows, error) => st.setSeriesState.run(ym, cp, strike, Date.now(), rows, error),
@@ -137,11 +182,35 @@ export function openStore(dataDir) {
     ensureMonths: (list) => db.transaction(() => list.forEach((ym) => st.ensureMonth.run(ym)))(),
     getMonths: () => st.getMonths.all(),
     resetRetryable: () => st.resetRetryable.run(),
+    // 행사가 탐색 기록
+    setProbe: (ym, cp, strike, hit, rows) => st.setProbe.run(ym, cp, strike, hit, rows, Date.now()),
+    getProbe: (ym, cp, strike) => st.getProbe.get(ym, cp, strike) ?? null,
+    probesOf: (ym) => st.probesOf.all(ym),
+    probeStats: (ym) => st.probeStats.all(ym),
+    clearProbes: (ym) => st.clearProbes.run(ym),
+    deleteCellsAfter: (ym, date) => st.deleteCellsAfter.run(ym, date),
+    /** 월물 데이터를 완전히 지웁니다 (재수집용). 지운 행 수를 돌려줍니다. */
+    wipeMonths: (list) => {
+      let rows = 0;
+      db.transaction(() => {
+        for (const ym of list) {
+          rows += db.prepare(`SELECT COUNT(*) AS n FROM daily WHERE ym=?`).get(ym).n;
+          st.wipeDaily.run(ym);
+          st.wipeSeries.run(ym);
+          st.wipeBoard.run(ym);
+          st.clearProbes.run(ym);
+          st.dropMonth.run(ym);
+        }
+      })();
+      return rows;
+    },
     setMonth: (ym, patch) => {
       const keys = Object.keys(patch).filter((k) => MONTH_COLS.includes(k));
       if (keys.length === 0) return;
       db.prepare(`UPDATE backfill_months SET ${keys.map((k) => `${k}=@${k}`).join(", ")} WHERE ym=@ym`).run({ ...patch, ym });
     },
+    /** 주어진 목록에 없는 월물 행을 backfill_months 에서 제거합니다 (범위 밖 월물 정리). */
+    dropMonthsExcept: (list) => st.dropMonthRange.run(JSON.stringify(list ?? [])),
     // index
     upsertIndexMany,
     indexRange: () => st.indexRange.get(),

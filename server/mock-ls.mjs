@@ -1,12 +1,23 @@
 // 로컬 테스트용 LS 흉내 서버. 키 없이 수집 로직을 시험할 때 사용합니다.
 //   node server/mock-ls.mjs                       (포트 4010)
 //   LS_BASE=http://localhost:4010 LS_APPKEY=x LS_APPSECRET=y npm run server
-// 실제 LS 와 다른 점: 가격은 가짜 수식, 상장 행사가는 5 단위만, 월물 상장 기간은 만기 100일 전부터.
-// 환경변수: MOCK_HOLIDAY=1 (전광판 거래량 0), MOCK_NODATA_BEFORE=202203 (그 이전 월물은 데이터 없음),
-//          MOCK_HOLIDAY_DATES=20260611 (휴장일 → 그 달 만기는 직전 거래일), MOCK_BLANK_QUIRK=1 (날짜를 비우면 최신이 아닌 오래된 구간을 돌려줌),
-//          MOCK_SHIFT_END=1 (만기 지난 월물 데이터가 만기일 6거래일 전에서 끊김),
-//          MOCK_NO_CONVERGE=1 (만기일에 외가격이 0.01로 수렴하지 않음 → 만기일 검증 경고 시험)
+//
+// 실제 시장에 가깝게 만들기 위한 것들
+//  · 행사가 격자는 server/option/rule.js 규칙을 그대로 씁니다 (등가 근처 2.5, 먼 쪽 5/10).
+//    → "간격을 추정해 걷는" 수집기가 절반만 줍는지, "2.5 전수" 수집기가 누락 0인지 시험됩니다.
+//  · 월물 상장 기간은 만기 100일 전부터.
+//
+// 환경변수
+//   MOCK_HOLIDAY=1           전광판 거래량 0 (휴장일)
+//   MOCK_NODATA_BEFORE=202203 그 이전 월물은 데이터 없음
+//   MOCK_HOLIDAY_DATES=...   휴장일 목록 → 그 달 만기는 직전 거래일로 당겨짐
+//   MOCK_BLANK_QUIRK=1       날짜를 비우면 최신이 아닌 오래된 구간을 돌려줌
+//   MOCK_SHIFT_END=1         만기 지난 월물 데이터가 만기일 6거래일 전에서 끊김
+//   MOCK_NO_CONVERGE=1       만기일에 외가격이 0.01로 수렴하지 않음(만기 검증 경고 시험)
+//   MOCK_T2301_PAST=1        만기 지난 월물에도 전광판을 응답(전광판 경로 시험). 기본은 빈 응답 → 격자 탐색
+//   MOCK_T2301_JANDATE=1     전광판에 jandatecnt(옵션잔존일)를 채움
 import http from "node:http";
+import { chainAround } from "./option/rule.js";
 
 const PAGE = 20;
 const NODATA_BEFORE = process.env.MOCK_NODATA_BEFORE || "202203";
@@ -23,6 +34,7 @@ const allDates = [];
 for (let ms = toMs(TODAY); allDates.length < 8 * 262; ms -= DAY) if (isWeekday(fmt(ms))) allDates.push(fmt(ms));
 
 const idxClose = (d) => Math.round((380 + 35 * Math.sin(toMs(d) / DAY / 70)) * 100) / 100;
+
 // 둘째 목요일, 휴장이면 직전 거래일
 const expiryOf = (ym) => {
   let ms = Date.UTC(+ym.slice(0, 4), +ym.slice(4) - 1, 1);
@@ -34,31 +46,46 @@ const expiryOf = (ym) => {
   while (!isWeekday(fmt(ms))) ms -= DAY;
   return fmt(ms);
 };
+
 const price = (cp, k, d, exp) => {
   const spot = idxClose(d);
   const intr = cp === "C" ? Math.max(spot - k, 0) : Math.max(k - spot, 0);
-  if (exp && d === exp && !process.env.MOCK_NO_CONVERGE) return Math.max(Math.round(intr * 100) / 100, 0.01); // 만기일: 외가격은 0.01 로 수렴
+  // 만기일: 외가격은 0.01 로 수렴 (수집기가 만기일을 데이터로 확정하는 근거)
+  if (exp && d === exp && !process.env.MOCK_NO_CONVERGE) return Math.max(Math.round(intr * 100) / 100, 0.01);
   return Math.round((intr + 1.5 + Math.abs(spot - k) * 0.03) * 100) / 100;
 };
 
-// 월물 정보: 상장 기간 / 상장 행사가
+// 월물 정보: 상장 기간 / 상장 행사가(실제 격자 규칙)
+const infoCache = new Map();
 function monthInfo(ym) {
-  if (ym < NODATA_BEFORE) return null;
-  const exp = expiryOf(ym);
-  const listed = fmt(toMs(exp) - 100 * DAY);
-  if (listed > TODAY) return null; // 아직 상장 전
-  const last = exp < TODAY ? exp : TODAY;
-  const center = Math.round(idxClose(last) / 5) * 5;
-  const strikes = [];
-  for (let k = center - 30; k <= center + 30; k += 5) strikes.push(k);
-  let dates = allDates.filter((d) => d >= listed && d <= last);
-  if (process.env.MOCK_SHIFT_END && exp < TODAY) dates = dates.slice(6);
-  return { exp, listed, last, strikes, center, dates };
+  if (infoCache.has(ym)) return infoCache.get(ym);
+  let out = null;
+  if (ym >= NODATA_BEFORE) {
+    const exp = expiryOf(ym);
+    const listed = fmt(toMs(exp) - 100 * DAY);
+    if (listed <= TODAY) {
+      const last = exp < TODAY ? exp : TODAY;
+      const center = idxClose(last);
+      const strikes = chainAround(center);
+      let dates = allDates.filter((d) => d >= listed && d <= last);
+      if (process.env.MOCK_SHIFT_END && exp < TODAY) dates = dates.slice(6);
+      out = { ym, exp, listed, last, strikes, center, dates };
+    }
+  }
+  infoCache.set(ym, out);
+  return out;
 }
-// 변동이 커지면 바깥 행사가가 나중에 신규 상장되는 상황: 중심에서 15 넘게 먼 행사가는 거리에 비례해 늦게 상장
+
+// 변동이 커지면 바깥 행사가가 나중에 신규 상장되는 상황.
+// 중심에서 먼 행사가는 늦게 상장되지만 **데이터는 반드시 있다** (상장일이 뒤로 밀릴 뿐).
+//  · 거리 40 까지는 상장 기간 전체
+//  · 그 밖은 거리에 비례해 늦게 시작하되, 전체 기간의 최대 60%까지만 밀립니다.
+//    (100% 밀리면 "데이터 0" 이 되어 미상장과 구분이 안 되고, 검증 자체가 무의미해집니다)
 const datesFor = (info, k) => {
-  const lag = Math.max(0, Math.round((Math.abs(k - info.center) - 15) * 2));
-  return lag ? info.dates.slice(0, Math.max(0, info.dates.length - lag)) : info.dates;
+  const over = Math.max(0, Math.abs(k - info.center) - 40);
+  const maxLag = Math.floor(info.dates.length * 0.6);
+  const lag = Math.min(maxLag, Math.round(over * 0.8));
+  return lag ? info.dates.slice(0, Math.max(2, info.dates.length - lag)) : info.dates;
 };
 
 const stats = {};
@@ -77,12 +104,14 @@ http
       const j = body ? JSON.parse(body) : {};
       stats[tr] = (stats[tr] ?? 0) + 1;
 
+      // ── 지수 일봉 (t8429) ──
       if (tr === "t8429") {
         const b = j.t8429InBlock;
         const cts = String(b.cts_date).trim();
         const start = cts ? allDates.findIndex((d) => d < cts) : 0;
-        const slice = allDates.slice(start, start + 500);
-        const next = allDates[start + 500] ? slice[slice.length - 1] : "";
+        const from = start < 0 ? 0 : start;
+        const slice = allDates.slice(from, from + 500);
+        const next = allDates[from + 500] ? slice[slice.length - 1] : "";
         return send({
           rsp_cd: "00000",
           rsp_msg: "정상",
@@ -91,28 +120,58 @@ http
         });
       }
 
+      // ── 옵션 전광판 (t2301) ──
       if (tr === "t2301") {
         const ym = j.t2301InBlock.yyyymm;
         const info = monthInfo(ym);
-        if (!info || info.exp < TODAY) return send({ rsp_cd: "00000", rsp_msg: "정상", t2301OutBlock: {}, t2301OutBlock1: [], t2301OutBlock2: [] });
-        const atm = Math.round(idxClose(TODAY) / 5) * 5;
+        const past = info && info.exp < TODAY;
+        if (!info || (past && !process.env.MOCK_T2301_PAST)) {
+          return send({ rsp_cd: "00000", rsp_msg: "정상", t2301OutBlock: {}, t2301OutBlock1: [], t2301OutBlock2: [] });
+        }
         const hol = Boolean(process.env.MOCK_HOLIDAY);
-        const row = (cp, k) => ({ actprice: k, price: hol ? 0 : price(cp, k, TODAY), open: 1, high: 2, low: 0.5, sign: "2", change: 0.5, volume: hol ? 0 : 100, mgjv: 500, atmgubun: k === atm ? "1" : "2" });
-        return send({ rsp_cd: "00000", rsp_msg: "정상", t2301OutBlock: { gmprice: idxClose(TODAY) }, t2301OutBlock1: info.strikes.map((k) => row("C", k)), t2301OutBlock2: info.strikes.map((k) => row("P", k)) });
+        const atm = info.strikes.reduce((b, k) => (Math.abs(k - info.center) < Math.abs(b - info.center) ? k : b), info.strikes[0]);
+        const jandate = process.env.MOCK_T2301_JANDATE
+          ? Math.max(0, Math.round((toMs(info.exp) - toMs(TODAY)) / DAY))
+          : 0;
+        const row = (cp, k) => ({
+          actprice: k,
+          optcode: `${cp === "C" ? "2" : "3"}${ym.slice(2)}${String(Math.round(k * 10)).padStart(5, "0")}`,
+          price: hol ? 0 : price(cp, k, TODAY, info.exp),
+          open: 1,
+          high: 2,
+          low: 0.5,
+          sign: "2",
+          change: 0.5,
+          volume: hol ? 0 : 100,
+          mgjv: 500,
+          atmgubun: k === atm ? "1" : k > info.center ? "3" : "2",
+          iv: 0.18,
+          jisuconv: info.center,
+        });
+        return send({
+          rsp_cd: "00000",
+          rsp_msg: "정상",
+          t2301OutBlock: { gmprice: idxClose(TODAY), jandatecnt: jandate, gmvolume: 1000, gmshcode: "A0166000" },
+          t2301OutBlock1: info.strikes.map((k) => row("C", k)),
+          t2301OutBlock2: info.strikes.map((k) => row("P", k)),
+        });
       }
 
+      // ── 과거 일봉 (t8427) ──
       if (tr === "t8427") {
         const b = j.t8427InBlock;
         const ym = b.yyyy + b.mm;
         const info = monthInfo(ym);
-        if (!info || !info.strikes.includes(Number(b.actprice))) return send({ rsp_cd: "00000", rsp_msg: "조회된 데이터가 없습니다.", t8427OutBlock: {}, t8427OutBlock1: [] });
+        if (!info || !info.strikes.includes(Number(b.actprice))) {
+          return send({ rsp_cd: "00000", rsp_msg: "조회된 데이터가 없습니다.", t8427OutBlock: {}, t8427OutBlock1: [] });
+        }
         const cp = b.cp_gbn === "2" ? "C" : "P";
         const dates = datesFor(info, Number(b.actprice));
         const cur = String(b.date).trim();
         stats[cur ? "t8427_dated" : "t8427_blank"] = (stats[cur ? "t8427_dated" : "t8427_blank"] ?? 0) + 1;
-        // 날짜 지정 시: 그 날짜(포함)부터 과거로. 비우면 최신부터(MOCK_BLANK_QUIRK=1 이면 40행 오래된 구간부터)
+        // 날짜 지정 시: 그 날짜(포함)부터 과거로. 비우면 최신부터(MOCK_BLANK_QUIRK=1 이면 오래된 구간부터)
         const quirkStart = process.env.MOCK_BLANK_QUIRK ? Math.min(40, Math.max(0, dates.length - 1)) : 0;
-        const start = cur ? Math.max(0, dates.findIndex((d) => d <= cur)) : quirkStart; // 커서 날짜부터 포함(중복 1행): 실제 LS 동작을 모를 때의 보수적 가정
+        const start = cur ? Math.max(0, dates.findIndex((d) => d <= cur)) : quirkStart;
         const slice = dates.slice(start, start + PAGE);
         const more = start + PAGE < dates.length;
         const rows = slice.map((d) => {
@@ -124,14 +183,22 @@ http
           { tr_cont: more ? "Y" : "N", tr_cont_key: "k" },
         );
       }
+
+      // ── 지수옵션 마스터 (t8433) ──
       if (tr === "t8433") {
         const out = [];
-        for (const ym of ["202612", "202701", "202702"]) {
+        const base = Number(TODAY.slice(0, 6));
+        for (let i = 0; i < 8; i++) {
+          const ym = String(base + i);
           const info = monthInfo(ym);
-          if (info) for (const k of info.strikes) for (const cp of ["C", "P"]) out.push({ hname: `${cp} ${ym} ${k.toFixed(1)}`, shcode: `${cp === "C" ? 2 : 3}01W${String(k).replace(".", "")}`, expcode: "KR4X", recprice: 1 });
+          if (!info) continue;
+          for (const k of info.strikes) {
+            for (const cp of ["C", "P"]) out.push({ hname: `${cp} ${ym} ${k.toFixed(1)}`, shcode: `${cp === "C" ? 2 : 3}${ym.slice(2)}${String(Math.round(k * 10)).padStart(5, "0")}`, expcode: "KR4X", recprice: 1 });
+          }
         }
         return send({ rsp_cd: "00000", rsp_msg: "정상", t8433OutBlock: out });
       }
+
       send({ rsp_cd: "99999", rsp_msg: "unknown tr " + tr });
     });
   })

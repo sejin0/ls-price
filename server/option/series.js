@@ -50,12 +50,19 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, st
   const seen = new Set();
   let total = 0;
   let msg = "";
+  let code = "";
 
   for (let page = 0; page < MAX_PAGES; page++) {
     const { json, trCont, trContKey } = await ls.post(MARKET, "t8427", t8427Body(ym, cp, strike, cursor), { cont, contKey });
     const raw = json.t8427OutBlock1;
     if (!Array.isArray(raw) || raw.length === 0) {
-      if (page === 0) msg = String(json.rsp_msg ?? "");
+      // 빈 응답의 "이유"를 구분해야 합니다.
+      //  rsp_cd 00000 = 정상 조회, 행이 없음 → 그 행사가는 상장되지 않음(확정 가능)
+      //  그 밖의 코드 = 오류/일시 장애 → 상장 여부를 알 수 없음(확정하면 안 됨)
+      if (page === 0) {
+        msg = String(json.rsp_msg ?? "");
+        code = String(json.rsp_cd ?? "");
+      }
       break;
     }
     const rows = raw
@@ -92,7 +99,9 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, st
     cont = "Y";
     contKey = trContKey;
   }
-  return { rows: total, msg, newest };
+  // code: 첫 응답의 rsp_cd. "00000" 이면 "정상 조회 + 행 없음"(= 미상장 확정),
+  // 그 밖이면 오류라 상장 여부를 확정할 수 없습니다.
+  return { rows: total, msg, newest, code: code || null };
 }
 
 // ───────── t2301: 옵션 전광판 (한 월물의 모든 행사가를 한 번에) ─────────

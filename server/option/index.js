@@ -3,7 +3,8 @@ import { createBackfill } from "./backfill.js";
 import { createDaily } from "./daily.js";
 import { openStore } from "./db.js";
 import { createLs } from "./ls.js";
-import { expiryDateFor, fetchBoard, t8427Body } from "./series.js";
+import { expiryDateFor, fetchBoard, nearest, t8427Body } from "./series.js";
+import { createSim, expiryInfo } from "./sim.js";
 import { nowMs, secondThursday, ymdKst } from "./util.js";
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
@@ -14,6 +15,7 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
   const ls = createLs({ getToken, lsBase });
   const backfill = createBackfill({ ls, store });
   const daily = createDaily({ ls, store, enabled });
+  const sim = createSim({ store });
 
   const needKeys = (res) => {
     if (enabled) return false;
@@ -27,11 +29,30 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
 
   app.post("/api/option/backfill/start", (req, res) => {
     if (needKeys(res)) return;
-    const r = backfill.start({ years: req.query.years ? Number(req.query.years) : undefined });
+    const r = backfill.start({
+      years: req.query.years ? Number(req.query.years) : undefined,
+      reset: req.query.reset === "1" || req.query.reset === "true",
+    });
     res.status(r.ok ? 202 : 409).json(r);
   });
 
   app.post("/api/option/backfill/stop", (_req, res) => res.json({ stopping: backfill.stop() }));
+
+  // 데이터 초기화(재수집용). options: months=쉼표구분(없으면 전부), 또는 ym=하나
+  app.post("/api/option/backfill/reset", (req, res) => {
+    if (backfill.isRunning()) return res.status(409).json({ ok: false, reason: "수집 중에는 초기화할 수 없습니다. 먼저 중단하세요." });
+    const raw = String(req.query.months ?? req.query.ym ?? "").trim();
+    const months = raw ? raw.split(",").map((s) => s.trim()).filter((s) => /^\d{6}$/.test(s)) : null;
+    const r = backfill.reset({ months });
+    res.status(r.ok ? 200 : 409).json(r);
+  });
+
+  // 누락 감사: 한 월물 또는 전 월물
+  app.get("/api/option/backfill/audit", (req, res) => {
+    const ym = String(req.query.ym ?? "");
+    if (/^\d{6}$/.test(ym)) return res.json(backfill.audit(ym));
+    res.json(backfill.auditAll());
+  });
 
   app.get("/api/option/daily/status", (_req, res) => res.json(daily.status()));
 
@@ -41,7 +62,20 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
   });
 
   // ───────── 월물표 화면 ─────────
-  app.get("/api/option/months", (_req, res) => res.json({ months: store.allBoards(), enabled }));
+  // 월물 목록 + 만기일/남은 일수. 좌우 < > 이동에 쓰이고, 시뮬레이터 가능 여부도 여기서 판단합니다.
+  app.get("/api/option/months", (_req, res) => {
+    const today = ymdKst(nowMs());
+    const latest = store.indexLatest();
+    res.json({
+      months: store.allBoards().map((b) => {
+        const exp = expiryInfo(store, b.ym, today);
+        return { ...b, expiry: exp.date, daysLeft: exp.daysLeft, expired: exp.expired };
+      }),
+      index: latest ? { date: latest.date, close: latest.close } : null,
+      today,
+      enabled,
+    });
+  });
 
   const cellOf = (map, cp, strike, date, prevDate) => {
     const c = map.get(`${cp}|${strike}|${date}`);
@@ -51,12 +85,16 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
     return { close: c.close, volume: c.volume, openyak: c.openyak, chg };
   };
 
-  // 선택한 날짜에 "상장돼 있던 모든 행사가"의 월물표.
-  // 종목의 첫 데이터 날짜 = 상장일 이므로, 그날 처음 나타난 행사가는 신규 상장으로 표시합니다.
+  // 월물표. 기본은 그 월물의 마지막 저장일(= 만기 지난 월물은 만기일 D-0).
+  //  - atm: 화면에 보이는 날짜의 KOSPI200 지수에 가장 가까운 행사가 (만기 미도래 월물은 당일 기준 지수)
+  //  - 종목의 첫 데이터 날짜 = 상장일이므로, 그날 처음 나타난 행사가는 신규 상장으로 표시합니다.
   app.get("/api/option/board", (req, res) => {
     const ym = String(req.query.ym ?? "");
     const b = store.getBoard(ym);
     if (!b) return res.status(404).json({ error: `${ym} 월물표가 아직 없습니다. (수집 현황 탭에서 진행 상태를 확인하세요)` });
+
+    const today = ymdKst(nowMs());
+    const expiry = expiryInfo(store, ym, today);
 
     const dates = store.datesOfMonth(ym, HISTORY_DAYS + 1);
     let index = 0;
@@ -85,10 +123,20 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
       newC: isNew("C", s),
       newP: isNew("P", s),
     }));
+
+    // 등가는 "그 날짜의 지수" 기준으로 계산합니다(만기 임박/미도래 모두 같은 규칙).
+    const idxRow = date ? store.indexOnOrBefore(date) : null;
+    const atm = strikes.length > 0 ? nearest(strikes, idxRow?.close ?? b.atm) : b.atm;
+
     res.json({
       ym,
       asof: b.asof,
-      atm: b.atm, // 가장 최근 등가(상장 중인 월물은 오늘, 만기 지난 월물은 만기 즈음)
+      atm,
+      atmDate: idxRow?.date ?? null,
+      atmIndex: idxRow?.close ?? null,
+      expiry: expiry.date,
+      daysLeft: expiry.daysLeft,
+      expired: expiry.expired,
       fut: b.fut,
       dates,
       index,
@@ -98,6 +146,35 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
       rows,
     });
   });
+
+  // ───────── 옵션가 시뮬레이터 ─────────
+  // 종목(월물·콜풋·행사가) + 예상 지수 + 경과 달력일 → 예상가 (최근 3개월 실측 계수)
+  app.get("/api/option/sim", (req, res) => {
+    const ym = String(req.query.ym ?? "");
+    const cp = req.query.cp === "P" ? "P" : "C";
+    const strike = Number(req.query.strike);
+    if (!/^\d{6}$/.test(ym) || !Number.isFinite(strike)) {
+      return res.status(400).json({ error: "ym=YYYYMM&cp=C|P&strike=숫자&target=예상지수&days=달력일 이 필요합니다." });
+    }
+    try {
+      const r = sim.predict({
+        ym,
+        cp,
+        strike,
+        price: Number(req.query.price) > 0 ? Number(req.query.price) : null,
+        index: Number(req.query.index) > 0 ? Number(req.query.index) : null,
+        target: Number(req.query.target),
+        days: Number(req.query.days),
+        asof: /^\d{8}$/.test(String(req.query.asof ?? "")) ? String(req.query.asof) : null,
+      });
+      res.status(r.ok ? 200 : 422).json(r);
+    } catch (e) {
+      res.status(500).json({ error: errMsg(e) });
+    }
+  });
+
+  // 시뮬레이터 표본 상태 (최근 3개월 데이터가 충분한지 / 언제부터 언제까지)
+  app.get("/api/option/sim/info", (_req, res) => res.json(sim.info()));
 
   // 오늘 장중 값: t2301 의 전 행사가를 같은 모양으로
   app.get("/api/option/live", async (req, res) => {
@@ -116,10 +193,18 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
       const callBy = new Map((json.t2301OutBlock1 ?? []).map((r) => [Number(r.actprice), r]));
       const putBy = new Map((json.t2301OutBlock2 ?? []).map((r) => [Number(r.actprice), r]));
       const strikes = [...new Set([...callBy.keys(), ...putBy.keys()])].filter(Number.isFinite).sort((x, y) => x - y);
+      const today = ymdKst(nowMs());
+      const expiry = expiryInfo(store, ym, today);
+      const fut = Number(json.t2301OutBlock?.gmprice) || null;
       res.json({
         ym,
-        atm: b.atm,
-        fut: Number(json.t2301OutBlock?.gmprice) || null,
+        atm: strikes.length > 0 && fut ? nearest(strikes, fut) : b.atm,
+        atmIndex: fut,
+        atmDate: today,
+        expiry: expiry.date,
+        daysLeft: expiry.daysLeft,
+        expired: expiry.expired,
+        fut,
         strikeCount: strikes.length,
         newCount: 0,
         rows: strikes.map((s) => ({ strike: s, c: mk(callBy.get(s)), p: mk(putBy.get(s)), newC: false, newP: false })),
