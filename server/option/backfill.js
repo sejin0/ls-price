@@ -28,6 +28,8 @@ const MAX_CONSEC_ERRORS = 6;
 const DEFAULT_YEARS = Number(process.env.BACKFILL_YEARS || 5);
 const INDEX_CODE = process.env.INDEX_CODE || "101"; // KOSPI200
 const BIG_GAP = Number(process.env.BACKFILL_BIG_GAP || 15); // 이보다 큰 행사가 구멍은 경고
+// 만기일에서 이만큼(달력일)보다 더 과거는 저장하지 않습니다. 50거래일 ≈ 75일이라 120일이면 충분합니다.
+const BOUND_DAYS = Number(process.env.BACKFILL_BOUND_DAYS ?? 120);
 // needs_review 는 여기 넣지 않습니다 — 지수가 나중에 들어오면 다음 실행에서 자동으로 복구되도록
 // 매 실행 한 번씩은 다시 확인합니다(지수 조회 1회뿐이라 비용이 없습니다).
 const SKIP_STATUSES = ["done", "nodata", "partial"];
@@ -162,7 +164,16 @@ export function createBackfill({ ls, store }) {
       job.current = `${label} · ${cp === "C" ? "콜" : "풋"} ${strike}`;
       bump();
       try {
-        const r = await fetchSeries(ls, store, { ym, cp, strike, startDate: exp.date, maxRows: ROWS_PER_SERIES });
+        const r = await fetchSeries(ls, store, {
+          ym,
+          cp,
+          strike,
+          startDate: exp.date,
+          maxRows: ROWS_PER_SERIES,
+          // 만기일 - 120일 밑으로는 저장하지 않습니다 (50거래일 ≈ 75일).
+          // 3/6/9/12월물은 상장이 1년 앞이라 하한선이 없으면 몇 년치가 들어옵니다.
+          minDate: addDays(exp.date, -BOUND_DAYS),
+        });
         if (r.rows > 0) {
           store.setProbe(ym, cp, strike, 1, r.rows);
           store.setSeriesState(ym, cp, strike, r.rows, null);

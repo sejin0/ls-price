@@ -40,10 +40,12 @@ export function expiryDateFor(store, ym, todayYmd) {
 /**
  * 한 종목의 일봉을 startDate(없으면 가장 최근)부터 과거 방향으로 이어받아 저장합니다.
  *  - stopAt : 이미 저장된 가장 최근 날짜에 도달하는 페이지에서 멈춤 (매일 보충용)
- *  - maxRows: 이 행 수 이상 받으면 멈춤 (0 = 상장일까지 전부). 만기일 기준 약 50거래일만 필요할 때 사용
+ *  - maxRows: 이 행 수 **만큼만** 남깁니다. 넘게 받아도 저장 후 오래된 행을 잘라냅니다.
+ *             만기일 기준 50거래일만 필요하므로 6/12월물처럼 상장이 긴 종목도 50행을 넘지 않습니다.
+ *  - minDate: 이 날짜 밑으로는 절대 내려가지 않습니다 (하한선). stopAt 이 null 이어도 안전합니다.
  * 반환: { rows: 저장한 행 수, msg: 첫 응답이 비었을 때 LS 메시지, newest: 첫 페이지에서 가장 최근 날짜 }
  */
-export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, startDate = null, maxRows = 0 }) {
+export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, startDate = null, maxRows = 0, minDate = null }) {
   let cursor = { date: startDate ?? " ", time: " " };
   let newest = null;
   let cont = "N";
@@ -79,7 +81,9 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, st
         volume: num(r.volume),
         openyak: num(r.openyak),
       }))
-      .filter((r) => /^\d{8}$/.test(r.date));
+      .filter((r) => /^\d{8}$/.test(r.date))
+      // 하한선 밑의 행은 저장하지 않습니다 (하한선이 없으면 6/12월물에서 몇 년치가 들어옵니다)
+      .filter((r) => !minDate || r.date >= minDate);
     if (rows.length === 0) break;
     store.upsertMany(rows);
     total += rows.length;
@@ -88,6 +92,7 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, st
     if (page === 0) newest = sorted[sorted.length - 1];
     const oldest = sorted[0];
     if (maxRows && total >= maxRows) break;
+    if (minDate && oldest <= minDate) break; // 하한선 도달
     if (stopAt && oldest <= stopAt) break;
     if (trCont === "N") break;
     const ob = json.t8427OutBlock ?? {};
@@ -100,6 +105,8 @@ export async function fetchSeries(ls, store, { ym, cp, strike, stopAt = null, st
     cont = "Y";
     contKey = trContKey;
   }
+  // 페이지 단위로 받으면 maxRows 를 넘길 수 있습니다(20행×3페이지=60행). 저장 후 잘라냅니다.
+  if (maxRows > 0) store.trimSeries(ym, cp, strike, maxRows);
   // code: 첫 응답의 rsp_cd. "00000" 이면 "정상 조회 + 행 없음"(= 미상장 확정),
   // 그 밖이면 오류라 상장 여부를 확정할 수 없습니다.
   return { rows: total, msg, newest, code: code || null };

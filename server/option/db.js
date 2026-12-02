@@ -106,6 +106,20 @@ export function openStore(dataDir) {
 
     // 만기일 이후 행 정리 / 월물 데이터 완전 삭제(재수집용)
     deleteCellsAfter: db.prepare(`DELETE FROM daily WHERE ym=? AND date > ?`),
+    // 종목(월물·콜풋·행사가)별로 최근 N행만 남기고 오래된 행을 지웁니다.
+    // 6/12월물은 상장이 1년 앞이라 그대로 두면 수백 행이 쌓입니다. 필요한 것은 만기일 기준 50일치뿐입니다.
+    trimSeries: db.prepare(`
+      DELETE FROM daily WHERE ym=? AND cp=? AND strike=? AND rowid NOT IN (
+        SELECT rowid FROM daily WHERE ym=? AND cp=? AND strike=? ORDER BY date DESC LIMIT ?
+      )`),
+    // 월물 전체를 한 번에 정리 (하루 1회 도는 스냅샷용)
+    trimMonth: db.prepare(`
+      DELETE FROM daily WHERE rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY cp, strike ORDER BY date DESC) AS rn
+          FROM daily WHERE ym = ?
+        ) WHERE rn > ?
+      )`),
     wipeDaily: db.prepare(`DELETE FROM daily WHERE ym=?`),
     wipeSeries: db.prepare(`DELETE FROM series_state WHERE ym=?`),
     wipeBoard: db.prepare(`DELETE FROM boards WHERE ym=?`),
@@ -195,6 +209,10 @@ export function openStore(dataDir) {
     probeStats: (ym) => st.probeStats.all(ym),
     clearProbes: (ym) => st.clearProbes.run(ym),
     deleteCellsAfter: (ym, date) => st.deleteCellsAfter.run(ym, date),
+    /** 종목별 최근 keep 행만 남깁니다. 지운 행 수를 돌려줍니다. */
+    trimSeries: (ym, cp, strike, keep) => st.trimSeries.run(ym, cp, strike, ym, cp, strike, keep).changes,
+    /** 월물 전체 종목을 최근 keep 행으로 정리합니다. */
+    trimMonth: (ym, keep) => st.trimMonth.run(ym, keep).changes,
     /** 월물 데이터를 완전히 지웁니다 (재수집용). 지운 행 수를 돌려줍니다. */
     wipeMonths: (list) => {
       let rows = 0;
