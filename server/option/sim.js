@@ -14,7 +14,8 @@
 //      → 지수 민감도(델타)·시간 감소(세타)·볼록성이 모두 자동으로 반영됩니다.
 //   4) 만기 도달은 내재가치, 최소 호가 0.01 하한을 적용합니다.
 
-import { addDays, DAY_MS, nowMs, secondThursday, ymdKst, ymdToUtc } from "./util.js";
+import { addDays, DAY_MS, nowMs, ymdKst, ymdToUtc } from "./util.js";
+import { expiryOf as expiryFromTable } from "./expiry.js";
 
 const WINDOW_MONTHS = Number(process.env.SIM_WINDOW_MONTHS || 3);
 const CACHE_MS = 10 * 60 * 1000;
@@ -34,19 +35,15 @@ const round2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 const r4 = (v) => (Number.isFinite(v) ? Math.round(v * 10000) / 10000 : null);
 
 /**
- * 월물 만기 정보. 둘째 목요일이고, 휴장이면 직전 거래일(지수 일봉의 거래일 목록으로 판단).
- *  - date: 만기일(YYYYMMDD), daysLeft: 오늘부터 만기일까지 달력일, expired: 만기가 지났는지
+ * 월물 만기 정보. **확정 표(expiry.js)** 를 그대로 씁니다 — 계산하지 않습니다.
+ *  - date: 만기일(YYYYMMDD), daysLeft: 기준일부터 만기일까지 달력일, expired: 만기가 지났는지
+ *  - unknown: 표에 없는 월물 (추정하지 않음)
  */
 export function expiryInfo(store, ym, todayYmd) {
-  const nominal = secondThursday(ym);
-  let date = nominal;
-  const cov = store.indexOnOrBefore(nominal);
-  if (cov) {
-    const gap = (ymdToUtc(nominal) - ymdToUtc(cov.date)) / DAY_MS;
-    if (gap >= 0 && gap <= 7) date = cov.date;
-  }
+  const date = expiryFromTable(ym);
+  if (!date) return { nominal: null, date: null, daysLeft: null, expired: false, unknown: true };
   const left = Math.round((ymdToUtc(date) - ymdToUtc(todayYmd)) / DAY_MS);
-  return { nominal, date, daysLeft: Math.max(0, left), expired: left < 0 };
+  return { nominal: date, date, daysLeft: Math.max(0, left), expired: left < 0, unknown: false };
 }
 
 // ───────── 블랙-숄즈 ─────────

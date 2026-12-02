@@ -114,6 +114,7 @@ export function openStore(dataDir) {
 
     upsertIndex: db.prepare(`INSERT INTO index_daily (date, close) VALUES (@date, @close) ON CONFLICT (date) DO UPDATE SET close=excluded.close`),
     indexRange: db.prepare(`SELECT MIN(date) AS min, MAX(date) AS max, COUNT(*) AS n FROM index_daily`),
+    indexOn: db.prepare(`SELECT date, close FROM index_daily WHERE date=?`),
     indexOnOrBefore: db.prepare(`SELECT date, close FROM index_daily WHERE date<=? ORDER BY date DESC LIMIT 1`),
     indexAfter: db.prepare(`SELECT date, close FROM index_daily WHERE date>? ORDER BY date ASC LIMIT 1`),
 
@@ -133,6 +134,9 @@ export function openStore(dataDir) {
     rowsOnDates: db.prepare(`SELECT cp, strike, date, close, volume, openyak FROM daily WHERE ym=? AND date IN (?, ?)`),
     rowsOn: db.prepare(`SELECT cp, strike, close FROM daily WHERE ym=? AND date=?`),
     firstDates: db.prepare(`SELECT cp, strike, MIN(date) AS first FROM daily WHERE ym=? GROUP BY cp, strike`),
+    seriesStats: db.prepare(`
+      SELECT cp, strike, COUNT(*) AS n, MIN(date) AS first, MAX(date) AS last
+      FROM daily WHERE ym=? GROUP BY cp, strike`),
     lastDateOfMonth: db.prepare(`SELECT MAX(date) AS d FROM daily WHERE ym=?`),
     cellOn: db.prepare(`SELECT close, volume FROM daily WHERE ym=? AND cp=? AND strike=? AND date=?`),
 
@@ -160,6 +164,8 @@ export function openStore(dataDir) {
     datesOfMonth: (ym, limit) => st.datesOfMonth.all(ym, limit).map((r) => r.date),
     rowsOnDates: (ym, d1, d2) => st.rowsOnDates.all(ym, d1, d2),
     firstDates: (ym) => st.firstDates.all(ym),
+    /** 종목별 저장 현황: { cp, strike, n(행 수), first, last } — 감사용 */
+    seriesStats: (ym) => st.seriesStats.all(ym),
     rowsOn: (ym, date) => st.rowsOn.all(ym, date),
     lastDateOfMonth: (ym) => st.lastDateOfMonth.get(ym)?.d ?? null,
     cellOn: (ym, cp, strike, date) => st.cellOn.get(ym, cp, strike, date) ?? null,
@@ -214,6 +220,8 @@ export function openStore(dataDir) {
     // index
     upsertIndexMany,
     indexRange: () => st.indexRange.get(),
+    /** 그 날짜 "정확히"의 지수 종가. 없으면 null (만기일 확정 검사에 씁니다 — 직전일로 대체하지 않음) */
+    indexOn: (d) => st.indexOn.get(d) ?? null,
     indexOnOrBefore: (d) => st.indexOnOrBefore.get(d) ?? null,
     indexAfter: (d) => st.indexAfter.get(d) ?? null,
     // daily runs

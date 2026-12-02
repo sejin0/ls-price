@@ -10,7 +10,9 @@
     "server": "node --env-file=.env server.js",
     "lint": "eslint .",
     "preview": "vite preview",
-    "mock": "node server/mock-ls.mjs"
+    "mock": "node server/mock-ls.mjs",
+    "verify:audit": "node scripts/audit-strikes.mjs",
+    "verify:mock": "node scripts/verify-strikes.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

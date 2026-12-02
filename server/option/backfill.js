@@ -1,41 +1,41 @@
-// 옵션 월물 수집 (누락 0 원칙)
+// 옵션 월물 수집 — 확정 만기일 표 + 등가 ±100칸 2.5 격자
 //
-// 수집 원칙
-//  1) 만기일을 "계산"이 아니라 "확정"합니다.
-//     명목일은 둘째 목요일이지만 휴장이면 당겨지므로 지수 일봉에서 실제 거래일로 보정하고,
-//     수집이 끝나면 "외가격이 0.01 로 수렴하는 날"을 찾아 데이터로 다시 확정합니다.
-//  2) 행사가 목록은 **추정하지 않습니다**. 두 가지 경로로 "전부"를 확보합니다.
-//      (a) t2301(옵션전광판)이 그 월물의 모든 행사가를 한 번에 줍니다. 응답이 오면 그게 정답입니다.
-//      (b) 응답이 없으면(만기 지난 월물 등) 등가에서 위/아래로 **최소 격자 2.5** 를 빠짐없이 훑습니다.
-//          실제 행사가 간격 2.5/5/10 은 모두 2.5 의 배수이므로 2.5 로 걷는 한 건너뛸 수 없습니다.
-//          (간격을 추정해 그 간격으로만 걷던 예전 방식은, 간격이 틀리면 조용히 절반이 사라졌습니다)
-//  3) 시도한 행사가는 전부 strike_probe 에 기록합니다(hit=1 상장 / 0 미상장).
-//     재시작하면 이미 시도한 것은 건너뛰되 "미상장" 기록까지 그대로 쓰이므로 정확히 이어집니다.
-//  4) 상장된 종목은 만기일부터 과거로 50봉(상장이 늦었으면 그만큼만)을 받습니다.
+// 수집 순서 (사용자 확정 로직)
+//   1) 만기일은 **계산하지 않고 표에서 가져옵니다** (expiry.js).
+//      표에 없는 월물은 추정하지 않고 건너뜁니다.
+//   2) 그 만기일 날짜에 **KOSPI200 지수 종가가 있는지** 확인합니다.
+//      등가(ATM)를 정하려면 그 날 지수가 반드시 필요합니다.
+//      없으면 그 월물은 `needs_review` 로 표시하고 **건너뜁니다**(사용자가 직접 확인).
+//   3) 등가 = round(지수 / 2.5) * 2.5.
+//      등가에서 위로 2.5씩 100칸, 아래로 2.5씩 100칸을 훑습니다.
+//      연속 미상장(12칸 = 30포인트)이면 그쪽은 끝.
+//   4) 콜/풋은 행사가가 쌍이고 종목코드 1번째 자리(2↔3)만 다릅니다.
+//      그래서 탐색은 콜로만 하고, 찾은 행사가의 풋을 이어서 받습니다.
+//      마지막에 **콜/풋 짝 검사**로 누락을 한 번 더 확인합니다.
+//   5) 상장된 종목은 만기일부터 과거로 50봉(없으면 그 이하)을 받습니다.
 
-import { addMonths, DAY_MS, nowMs, secondThursday, sleep, ymdKst, ymdToUtc, ymLabel } from "./util.js";
+import { addDays, DAY_MS, nowMs, sleep, ymdKst, ymdToUtc, ymLabel } from "./util.js";
 import { fetchBoard, fetchIndexDaily, fetchSeries, nearest } from "./series.js";
+import { expiryOf, isUnknownMonth, monthsUpTo, TABLE_FIRST } from "./expiry.js";
+import { optionCode, unpairedStrikes } from "./optcode.js";
 
-const MIN_STEP = 2.5; // 절대 최소 격자. 실제 간격(2.5/5/10)을 모두 나눕니다.
+const STEP = 2.5; // 등가·행사가 격자 단위 (실제 간격 2.5/5/10 은 모두 2.5의 배수)
+const WING_SLOTS = Number(process.env.BACKFILL_WING_SLOTS || 100); // 등가에서 위/아래 각 몇 칸
 const EMPTY_RUN = Number(process.env.BACKFILL_EMPTY_RUN || 12); // 연속 미상장 허용 (2.5×12 = 30포인트)
-const MAX_STEPS = Number(process.env.BACKFILL_MAX_STEPS || 300); // 한 방향 최대 탐색 칸
+const ROWS_PER_SERIES = Number(process.env.BACKFILL_ROWS ?? 50); // 종목당 일봉 수
 const MONTH_PAUSE_MS = Number(process.env.BACKFILL_MONTH_PAUSE_MS || 2000);
 const MAX_CONSEC_ERRORS = 6;
 const DEFAULT_YEARS = Number(process.env.BACKFILL_YEARS || 5);
-const ROWS_PER_SERIES = Number(process.env.BACKFILL_ROWS ?? 50); // 종목당 일봉 수 (20건 단위로 받으므로 조금 넘을 수 있음)
 const INDEX_CODE = process.env.INDEX_CODE || "101"; // KOSPI200
-const EXPIRY_MIN_RATIO = Number(process.env.EXPIRY_CHECK_MIN_RATIO ?? 0.8); // 외가격 0.01 비율 하한
-const EXPIRY_MIN_SAMPLE = 8;
-const LOWER_MUL = Number(process.env.BACKFILL_LOWER_MUL || 0.35); // 등가 대비 아래쪽 탐색 한계
-const UPPER_MUL = Number(process.env.BACKFILL_UPPER_MUL || 1.8); // 등가 대비 위쪽 탐색 한계
-const BIG_GAP = Number(process.env.BACKFILL_BIG_GAP || 15); // 이보다 큰 행사가 구멍은 보고 대상
-const DONE_STATUSES = ["done", "nodata", "partial"];
+const BIG_GAP = Number(process.env.BACKFILL_BIG_GAP || 15); // 이보다 큰 행사가 구멍은 경고
+// needs_review 는 여기 넣지 않습니다 — 지수가 나중에 들어오면 다음 실행에서 자동으로 복구되도록
+// 매 실행 한 번씩은 다시 확인합니다(지수 조회 1회뿐이라 비용이 없습니다).
+const SKIP_STATUSES = ["done", "nodata", "partial"];
 
 class Stop extends Error {}
 class Halt extends Error {}
 
 const r2 = (v) => Math.round(v * 100) / 100;
-const daysBetween = (a, b) => Math.round((ymdToUtc(a) - ymdToUtc(b)) / DAY_MS);
 
 export function createBackfill({ ls, store }) {
   const job = {
@@ -54,7 +54,7 @@ export function createBackfill({ ls, store }) {
   const savedState = () => store.getMeta("backfill_state");
   const years = () => Number(store.getMeta("backfill_years") ?? DEFAULT_YEARS);
   const warn = (msg) => {
-    if (!job.warnings.includes(msg) && job.warnings.length < 40) job.warnings.push(msg);
+    if (!job.warnings.includes(msg) && job.warnings.length < 60) job.warnings.push(msg);
   };
   const note = (msg) => {
     if (msg && !job.notes.includes(msg) && job.notes.length < 8) job.notes.push(msg);
@@ -62,92 +62,59 @@ export function createBackfill({ ls, store }) {
 
   // ───────────────────────── 월물 목록 ─────────────────────────
   /**
-   * "만기가 이미 지난 가장 최근 월물"부터 과거 N년치.
-   * 오늘(2026-12-01)이면 202612 만기는 12-10(미도래) → 최신은 202611.
-   * 12월·내년 물은 나중에 따로 배치로 수집합니다.
+   * 만기일 표에서 "이미 만기가 지난" 월물만, 최신순 기준 years 년치.
+   * 오늘(2026-12-02)이면 202612 는 표에 없고 202611 만기가 11/12 라 최신은 202611.
    */
   function monthList(y) {
-    const today = ymdKst(nowMs());
-    let latest = today.slice(0, 6);
-    for (let i = 0; i < 6; i++) {
-      if (secondThursday(latest) < today) break;
-      latest = addMonths(latest, -1);
-    }
-    const first = addMonths(latest, -(y * 12 - 1));
-    const out = [];
-    for (let ym = first; ym <= latest; ym = addMonths(ym, 1)) out.push(ym);
-    return out;
+    return monthsUpTo(ymdKst(nowMs()), y);
   }
 
   // ───────────────────────── 만기일 확정 ─────────────────────────
   /**
-   * 명목일(둘째 목요일) → 지수 거래일로 보정. 아직 미래면 pending(상장 중).
-   * 실제 확정은 수집 후 detectExpiryFromData() 가 "외가격 0.01 수렴"으로 다시 잡습니다.
+   * 표의 만기일 + 그 날짜의 지수 종가.
+   * 지수가 없으면 등가를 정할 수 없으므로 수집하지 않고 needs_review 로 남깁니다.
    */
-  function resolveExpiry(ym) {
-    const today = ymdKst(nowMs());
-    const nominal = secondThursday(ym);
-    if (nominal > today) return { nominal, date: nominal, pending: true, shifted: 0 };
-    const before = store.indexOnOrBefore(nominal);
-    if (!before) return { nominal, date: nominal, pending: false, shifted: 0 };
-    const gap = daysBetween(nominal, before.date);
-    if (gap >= 0 && gap <= 7) return { nominal, date: before.date, pending: false, shifted: gap };
-    return { nominal, date: nominal, pending: false, shifted: 0 };
+  function expiryCheck(ym) {
+    const date = expiryOf(ym);
+    if (!date) {
+      return { ok: false, date: null, reason: isUnknownMonth(ym) ? "만기일 표에 없는 월물" : "만기일 없음" };
+    }
+    const idx = store.indexOn(date); // 그 날짜 "정확히" — 직전일로 대체하지 않습니다
+    if (!idx) {
+      return { ok: false, date, reason: `만기일 ${date} 의 ${INDEX_CODE} 지수 종가 없음` };
+    }
+    return { ok: true, date, close: idx.close, atm: r2(Math.round(idx.close / STEP) * STEP) };
   }
 
   // ───────────────────────── 지수 ─────────────────────────
-  /**
-   * 지수 일봉을 항상 최신까지 채웁니다.
-   * 예전 코드는 "가장 오래된 날짜"만 확인해서, 한 번 받아두면 최신이 영원히 낡은 채로 남았습니다.
-   */
+  /** 지수 일봉을 수집 범위 시작까지 채웁니다. 지수가 없으면 등가를 못 정합니다. */
   async function refreshIndex(y) {
-    const t = nowMs();
-    const k = new Date(t + 9 * 3600 * 1000);
-    const needFrom = `${k.getUTCFullYear() - y - 1}${String(k.getUTCMonth() + 1).padStart(2, "0")}01`;
+    const list = monthList(y);
+    const today = ymdKst(nowMs());
+    // 실제 수집 대상의 첫 월물 기준. (표 전체를 기준으로 잡으면 1년치만 받아도 5년치 지수를 받습니다)
+    const first = list[0] ?? TABLE_FIRST;
+    const needFrom = addDays(`${first.slice(0, 4)}-${first.slice(4)}-01`.replace(/-/g, ""), -10);
     const range = store.indexRange();
-    const today = ymdKst(t);
-    const fresh = range.n > 0 && range.min <= needFrom && range.max >= ymdKst(t - 4 * DAY_MS);
-    if (fresh) return { fetched: 0, range };
+
+    // 이미 충분하면 다시 받지 않습니다 (min 이 범위를 덮고, max 가 최근이면)
+    if (range.n > 0 && range.min <= needFrom && range.max >= ymdKst(nowMs() - 4 * DAY_MS)) {
+      return { fetched: 0, range };
+    }
     job.phase = "지수 일봉";
-    job.current = "KOSPI200 지수 일봉";
+    job.current = `${INDEX_CODE} 지수 일봉`;
     const n = await fetchIndexDaily(ls, store, { code: INDEX_CODE, needFrom });
     const after = store.indexRange();
     if (after.n === 0) throw new Halt(`지수(${INDEX_CODE}) 일봉이 조회되지 않습니다. INDEX_CODE 를 확인하세요.`);
+    note(`지수 ${after.n}행 (${after.min} ~ ${after.max})`);
     if (after.max < today) note(`지수 최신일 ${after.max} — 오늘(${today}) 자료는 아직 없습니다(장중/휴장).`);
     return { fetched: n, range: after };
   }
 
-  // ───────────────────────── 만기일 검증 ─────────────────────────
-  /**
-   * 만기일에는 외가격 옵션이 호가 최소단위 0.01 로 수렴합니다.
-   * 저장된 날짜들 중 그 비율이 가장 높은 날이 "실제 만기일"입니다.
-   */
-  function otmRatio(ym, date) {
-    const idx = store.indexOnOrBefore(date);
-    if (!idx) return null;
-    const rows = store.rowsOn(ym, date);
-    if (rows.length === 0) return null;
-    const margin = 2 * MIN_STEP;
-    let n = 0;
-    let zero = 0;
-    for (const r of rows) {
-      const otm = r.cp === "C" ? r.strike > idx.close + margin : r.strike < idx.close - margin;
-      if (!otm) continue;
-      n++;
-      if (r.close !== null && r.close <= 0.0101) zero++;
-    }
-    return { date, index: idx.close, n, zero, ratio: n ? zero / n : null };
-  }
-
-  /** 후보 날짜들 중 외가격 0.01 비율이 가장 높은 날 (= 실제 만기일) */
-  function detectExpiryFromData(ym, candidates) {
-    let best = null;
-    for (const d of candidates) {
-      const v = otmRatio(ym, d);
-      if (!v || v.n < EXPIRY_MIN_SAMPLE) continue;
-      if (!best || (v.ratio ?? 0) > (best.ratio ?? 0)) best = v;
-    }
-    return best;
+  /** 만기일 지수가 없는 월물 = 사용자가 확인해야 할 목록 */
+  function needsReview() {
+    return monthList(years())
+      .filter((ym) => !expiryCheck(ym).ok)
+      .map((ym) => ({ ym, ...expiryCheck(ym) }));
   }
 
   /** 행사가 사이 큰 구멍 (내부 누락 감지) */
@@ -163,24 +130,23 @@ export function createBackfill({ ls, store }) {
   // ───────────────────────── 한 월물 수집 ─────────────────────────
   async function backfillMonth(ym) {
     const label = ymLabel(ym);
-    const today = ymdKst(nowMs());
-    const exp = resolveExpiry(ym);
-    const anchor = exp.pending ? today : exp.date;
+    const exp = expiryCheck(ym);
 
-    const idxRow = store.indexOnOrBefore(anchor);
-    if (!idxRow) throw new Halt(`${label}: 기준일 ${anchor} 지수가 없습니다`);
+    // ① 만기일/지수가 확정되지 않으면 건너뛰고 로그만 (사용자가 확인)
+    if (!exp.ok) {
+      store.setMonth(ym, { status: "needs_review", finished_at: nowMs(), note: exp.reason });
+      warn(`${label}: ${exp.reason} — 건너뜀(확인 필요)`);
+      console.log(`[backfill] ${label} needs_review · ${exp.reason}`);
+      return;
+    }
 
-    const center = r2(Math.round(idxRow.close / MIN_STEP) * MIN_STEP);
-    const lo = Math.max(MIN_STEP, r2(Math.floor((idxRow.close * LOWER_MUL) / MIN_STEP) * MIN_STEP));
-    const hi = r2(Math.ceil((idxRow.close * UPPER_MUL) / MIN_STEP) * MIN_STEP);
-
+    const atm = exp.atm;
     store.setMonth(ym, { status: "running", started_at: nowMs(), finished_at: null, note: null });
     job.phase = label;
-    job.current = `${label} · 만기 ${exp.date}${exp.pending ? "(미도래)" : ""} · 등가 ${center}`;
+    job.current = `${label} · 만기 ${exp.date} · 등가 ${atm}`;
 
     let consecErr = 0;
     let requests = 0;
-    let source = "grid"; // grid | board
 
     const bump = () => {
       if (job.stop) throw new Stop();
@@ -196,7 +162,7 @@ export function createBackfill({ ls, store }) {
       job.current = `${label} · ${cp === "C" ? "콜" : "풋"} ${strike}`;
       bump();
       try {
-        const r = await fetchSeries(ls, store, { ym, cp, strike, startDate: anchor, maxRows: ROWS_PER_SERIES });
+        const r = await fetchSeries(ls, store, { ym, cp, strike, startDate: exp.date, maxRows: ROWS_PER_SERIES });
         if (r.rows > 0) {
           store.setProbe(ym, cp, strike, 1, r.rows);
           store.setSeriesState(ym, cp, strike, r.rows, null);
@@ -205,12 +171,11 @@ export function createBackfill({ ls, store }) {
         }
         // 행이 없을 때 "미상장"으로 확정할 수 있는 것은 rsp_cd 가 정상(00000)일 때뿐입니다.
         // 그 밖의 코드는 일시 장애이므로 기록하지 않고 다음 실행에서 다시 시도합니다.
-        // (여기서 0 으로 확정해 버리면 그 행사가가 영구히 사라집니다 = 조용한 누락)
         if (r.code !== "00000") {
           const why = `rsp_cd=${r.code ?? "없음"} ${r.msg}`.trim();
           store.setSeriesState(ym, cp, strike, 0, why);
           job.errors.push(`${job.current}: 응답 확인 불가(${why})`);
-          if (++consecErr >= MAX_CONSEC_ERRORS) throw new Halt(`${label}: 확인 불가 ${MAX_CONSEC_ERRORS}회 연속으로 중단 (${why})`);
+          if (++consecErr >= MAX_CONSEC_ERRORS) throw new Halt(`${label}: 확인 불가 ${MAX_CONSEC_ERRORS}회 연속 중단 (${why})`);
           return null;
         }
         store.setProbe(ym, cp, strike, 0, 0);
@@ -221,107 +186,100 @@ export function createBackfill({ ls, store }) {
         const msg = e instanceof Error ? e.message : String(e);
         store.setSeriesState(ym, cp, strike, 0, msg);
         job.errors.push(`${job.current}: ${msg}`);
-        // 실패는 "미상장"으로 확정하지 않습니다 — 기록을 남기지 않아 다음 실행에서 다시 시도합니다.
-        if (++consecErr >= MAX_CONSEC_ERRORS) throw new Halt(`${label}: 오류 ${MAX_CONSEC_ERRORS}회 연속으로 중단 (${msg})`);
+        if (++consecErr >= MAX_CONSEC_ERRORS) throw new Halt(`${label}: 오류 ${MAX_CONSEC_ERRORS}회 연속 중단 (${msg})`);
         return null;
       }
     };
 
-    // (a) 전광판: 한 번에 그 월물의 모든 행사가
-    job.phase = `${label} 행사가 목록`;
+    // ② 등가에서 2.5씩 위/아래 100칸 탐색 (콜 기준 — 콜/풋은 쌍)
+    job.phase = `${label} 격자 탐색`;
+    const capped = { up: false, down: false };
+    const walk = async (dir) => {
+      let s = r2(atm + dir * STEP);
+      let miss = 0;
+      for (let i = 0; i < WING_SLOTS; i++, s = r2(s + dir * STEP)) {
+        if (s <= 0) break;
+        const r = await probe("C", s);
+        if (r === null) continue; // 오류는 "미상장"으로 세지 않음
+        if (r.hit) {
+          miss = 0;
+          if (i === WING_SLOTS - 1) capped[dir > 0 ? "up" : "down"] = true; // 상한에 걸려 잘렸을 수 있음
+        } else if (++miss >= EMPTY_RUN) break;
+      }
+    };
+    await probe("C", atm);
+    await walk(1);
+    await walk(-1);
+
+    // ③ 찾은 행사가의 풋을 이어서 받기 (콜/풋은 반드시 쌍)
+    const listedC = store.probesOf(ym).filter((p) => p.cp === "C" && p.hit === 1).map((p) => p.strike).sort((a, b) => a - b);
+    job.phase = `${label} 풋 수집`;
+    for (const s of listedC) await probe("P", s);
+
+    // ④ 전광판(t2301)이 응답하면 대조용으로만 사용 (현재 상장 월물에만 응답)
     let boardStrikes = null;
     try {
-      bump();
       const b = await fetchBoard(ls, ym);
       if (b && b.strikes.length >= 3) boardStrikes = b.strikes;
     } catch {
-      boardStrikes = null; // 만기 지난 월물은 전광판이 비어 있을 수 있습니다 → 격자 탐색으로
-    }
-
-    if (boardStrikes) {
-      source = "board";
-      job.phase = `${label} 일봉 수집`;
-      for (const s of boardStrikes) {
-        for (const cp of ["C", "P"]) await probe(cp, s);
-      }
-    } else {
-      // (b) 2.5 격자 전수 탐색
-      job.phase = `${label} 격자 탐색`;
-      const walk = async (cp, dir) => {
-        let s = dir > 0 ? center : r2(center - MIN_STEP);
-        let miss = 0;
-        for (let n = 0; n < MAX_STEPS; n++, s = r2(s + dir * MIN_STEP)) {
-          if (s < lo || s > hi) break;
-          const r = await probe(cp, s);
-          if (r === null) continue; // 오류는 미상장으로 세지 않음
-          if (r.hit) miss = 0;
-          else if (++miss >= EMPTY_RUN) break;
-        }
-      };
-      for (const cp of ["C", "P"]) {
-        for (const dir of [1, -1]) await walk(cp, dir);
-      }
+      boardStrikes = null;
     }
 
     // ── 집계 ──
     const probes = store.probesOf(ym);
-    const listed = probes.filter((p) => p.hit === 1);
-    const strikesAll = [...new Set(listed.map((p) => p.strike))].sort((a, b) => a - b);
-    const failed = job.errors.filter((e) => e.startsWith(label) || e.includes(`· ${label}`)).length;
+    const strikesAll = [...new Set(probes.filter((p) => p.hit === 1).map((p) => p.strike))].sort((a, b) => a - b);
+    // 오류 메시지 형식은 `${label} · 콜 830: ...` 이므로 label 이 앞에 옵니다.
+    const failed = job.errors.filter((e) => e.startsWith(`${label} ·`)).length;
 
-    // 전광판이 준 목록과 실제 저장된 행사가가 어긋나면 경고 (전광판 경로 검증)
+    // 콜/풋 짝 검사 — 한쪽만 있으면 누락입니다
+    const listedCodes = new Set(probes.filter((p) => p.hit === 1).map((p) => optionCode(p.cp, ym, p.strike)));
+    const unpaired = unpairedStrikes(ym, strikesAll, listedCodes);
+    if (unpaired.length > 0) {
+      warn(`${label}: 콜/풋 짝 불일치 ${unpaired.length}건 (예: ${unpaired[0].strike} → 콜 ${unpaired[0].call ? "O" : "X"} / 풋 ${unpaired[0].put ? "O" : "X"})`);
+    }
+
+    // 전광판 대조 — 격자가 전광판보다 적게 찾았으면 누락
     if (boardStrikes) {
       const saved = new Set(strikesAll);
       const miss = boardStrikes.filter((s) => !saved.has(s));
-      if (miss.length > 0) warn(`${label}: 전광판 ${boardStrikes.length}개 중 ${miss.length}개 미수집 (${miss.slice(0, 6).join(", ")}${miss.length > 6 ? " …" : ""})`);
+      if (miss.length > 0) warn(`${label}: 전광판 ${boardStrikes.length}개 중 ${miss.length}개 누락 (${miss.slice(0, 6).join(", ")})`);
     }
 
-    // ── 만기일 데이터 기반 확정 ──
-    let expiryFinal = exp.date;
-    let verification = null;
-    if (!exp.pending && strikesAll.length > 0) {
-      const dates = store.datesOfMonth(ym, 12);
-      const best = detectExpiryFromData(ym, dates);
-      if (best) {
-        verification = best;
-        expiryFinal = best.date;
-        if (best.date !== exp.date) {
-          warn(`${label}: 만기일 보정 ${exp.date} → ${best.date} (외가격 0.01 ${Math.round((best.ratio ?? 0) * 100)}%)`);
-        }
-        if ((best.ratio ?? 0) < EXPIRY_MIN_RATIO) {
-          warn(`${label}: 만기일 ${best.date} 외가격 0.01 비율 ${Math.round((best.ratio ?? 0) * 100)}% (${best.zero}/${best.n}) — 만기일이 아닐 수 있습니다`);
-        }
-        // 만기일 이후 데이터는 남기지 않습니다.
-        const after = dates.filter((d) => d > expiryFinal);
-        for (const d of after) store.deleteCellsAfter(ym, expiryFinal);
-      }
+    // 상한(100칸)에 걸렸으면 범위가 잘렸을 수 있음
+    if (capped.up || capped.down) {
+      warn(`${label}: ${capped.up ? "위" : ""}${capped.down ? "아래" : ""} ${WING_SLOTS}칸 상한에 걸림 — 실제 상장이 더 넓을 수 있습니다`);
     }
-
-    const status = failed > 0 ? "partial" : strikesAll.length > 0 ? "done" : "nodata";
-    const notes = [];
-    if (status === "nodata") notes.push(`등가 ${center} 근처에서 상장 행사가를 찾지 못했습니다`);
-    if (status === "partial") notes.push(`오류 ${failed}건 — 다시 시작하면 해당 종목만 재시도`);
-    notes.push(`행사가 ${strikesAll.length}개 (${strikesAll[0]?.toFixed(1) ?? "-"} ~ ${strikesAll[strikesAll.length - 1]?.toFixed(1) ?? "-"})`);
-    notes.push(source === "board" ? "전광판 목록 기준" : "2.5 격자 전수 탐색");
-    if (verification) notes.push(`만기 ${expiryFinal} 외가격 0.01 ${Math.round((verification.ratio ?? 0) * 100)}% (${verification.zero}/${verification.n})`);
-    if (exp.pending) notes.push("미도래 월물 — 오늘 등가 기준");
 
     const holes = holesIn(strikesAll);
     if (holes.length > 0) warn(`${label}: 행사가 ${holes.length}곳에 ${BIG_GAP} 초과 구멍 (예: ${holes[0].from} → ${holes[0].to})`);
+
+    // ── 저장 ──
+    const status = failed > 0 ? "partial" : strikesAll.length > 0 ? "done" : "nodata";
+    const notes = [];
+    notes.push(`행사가 ${strikesAll.length}개 (${strikesAll[0]?.toFixed(1) ?? "-"} ~ ${strikesAll[strikesAll.length - 1]?.toFixed(1) ?? "-"})`);
+    notes.push(`등가 ${atm} · 지수 ${exp.close}`);
+    notes.push(`만기 ${exp.date} (표 확정)`);
+    if (status === "nodata") notes.push("등가 근처에서 상장 행사가를 찾지 못했습니다");
+    if (status === "partial") notes.push(`오류 ${failed}건 — 다시 시작하면 해당 종목만 재시도`);
+    if (unpaired.length > 0) notes.push(`콜/풋 짝 불일치 ${unpaired.length}건`);
+    if (holes.length > 0) notes.push(`구멍 ${holes.length}곳`);
 
     store.setMonth(ym, {
       status,
       finished_at: nowMs(),
       note: notes.join(" · "),
       strikes: strikesAll.length,
-      series_done: listed.length,
+      series_done: probes.filter((p) => p.hit === 1).length,
       rows: store.rowCount(ym),
     });
+    if (strikesAll.length > 0) store.saveBoard(ym, nearest(strikesAll, atm), strikesAll, null, exp.date);
 
-    if (strikesAll.length > 0) store.saveBoard(ym, nearest(strikesAll, center), strikesAll, null, expiryFinal);
-
-    job.progress = { ym, source, strikes: strikesAll.length, rows: store.rowCount(ym), requests, expiry: expiryFinal, holes: holes.length };
-    console.log(`[backfill] ${label} ${status} · 행사가 ${strikesAll.length}개 · 만기 ${expiryFinal} · 요청 ${requests}회 (${source})`);
+    job.progress = { ym, strikes: strikesAll.length, rows: store.rowCount(ym), requests, expiry: exp.date, atm, unpaired: unpaired.length, holes: holes.length };
+    console.log(
+      `[backfill] ${label} ${status} · 만기 ${exp.date} · 등가 ${atm} · 행사가 ${strikesAll.length}개 · 요청 ${requests}회` +
+        (unpaired.length ? ` · 짝불일치 ${unpaired.length}` : "") +
+        (holes.length ? ` · 구멍 ${holes.length}` : ""),
+    );
   }
 
   // ───────────────────────── 실행 ─────────────────────────
@@ -336,15 +294,17 @@ export function createBackfill({ ls, store }) {
     job.progress = null;
     store.setMeta("backfill_state", "running");
     try {
-      await refreshIndex(years());
+      const y = years();
+      await refreshIndex(y);
 
-      const list = monthList(years());
+      const list = monthList(y);
+      if (list.length === 0) throw new Halt("수집할 월물이 없습니다 (만기일 표 확인)");
       store.ensureMonths(list);
-      store.dropMonthsExcept(list); // 예전에 만들어진 범위 밖 월물(12월·내년)은 목록에서 제거
+      store.dropMonthsExcept(list); // 표 범위 밖(12월·내년) 월물은 목록에서 제거
 
       const todo = store
         .getMonths()
-        .filter((m) => list.includes(m.ym) && !DONE_STATUSES.includes(m.status))
+        .filter((m) => list.includes(m.ym) && !SKIP_STATUSES.includes(m.status))
         .sort((a, b) => b.ym.localeCompare(a.ym)); // 최신(202611) → 과거
 
       note(`대상 ${list.length}개 월물 (${list[0]} ~ ${list[list.length - 1]}), 남은 ${todo.length}개`);
@@ -377,7 +337,7 @@ export function createBackfill({ ls, store }) {
     const list = months && months.length > 0 ? months : store.getMonths().map((m) => m.ym);
     const rows = store.wipeMonths(list);
     store.setMeta("backfill_state", "idle");
-    store.setMeta("backfill_step", ""); // 예전 방식의 격자 고정값 제거
+    store.setMeta("backfill_step", "");
     console.log(`[backfill] 초기화: ${list.length}개 월물 (${list[0] ?? "-"} ~ ${list[list.length - 1] ?? "-"}), ${rows}행 삭제`);
     return { ok: true, months: list.length, rows, list };
   }
@@ -414,7 +374,7 @@ export function createBackfill({ ls, store }) {
   };
 
   // ───────────────────────── 감사 ─────────────────────────
-  /** 한 월물 감사: 시도 / 상장 / 저장 을 대조해 누락을 드러냅니다. */
+  /** 한 월물 감사: 시도 / 상장 / 저장 / 짝 을 대조해 누락을 드러냅니다. */
   function audit(ym) {
     const probes = store.probesOf(ym);
     const listedC = probes.filter((p) => p.cp === "C" && p.hit === 1).map((p) => p.strike).sort((a, b) => a - b);
@@ -422,16 +382,22 @@ export function createBackfill({ ls, store }) {
     const listedAll = [...new Set([...listedC, ...listedP])].sort((a, b) => a - b);
     const saved = new Set(store.strikesOf(ym));
     const missing = listedAll.filter((k) => !saved.has(k));
-    const b = store.getBoard(ym);
+    const listedCodes = new Set(probes.filter((p) => p.hit === 1).map((p) => optionCode(p.cp, ym, p.strike)));
+    const exp = expiryCheck(ym);
+    const m = store.getMonths().find((x) => x.ym === ym);
     return {
       ym,
-      expiry: b?.asof ?? null,
+      status: m?.status ?? null,
+      expiry: exp.date,
+      index: exp.ok ? exp.close : null,
+      atm: exp.ok ? exp.atm : null,
       tried: probes.length,
       listed: { call: listedC.length, put: listedP.length, union: listedAll.length },
+      unpaired: unpairedStrikes(ym, listedAll, listedCodes),
       savedStrikes: saved.size,
       missing,
       holes: holesIn(listedAll),
-      note: store.getMonths().find((m) => m.ym === ym)?.note ?? null,
+      note: m?.note ?? null,
     };
   }
 
@@ -442,8 +408,11 @@ export function createBackfill({ ls, store }) {
       months: rows,
       totals: {
         months: rows.length,
+        done: rows.filter((r) => r.status === "done").length,
+        needsReview: rows.filter((r) => r.status === "needs_review").length,
         strikes: rows.reduce((a, r) => a + r.listed.union, 0),
         missing: rows.reduce((a, r) => a + r.missing.length, 0),
+        unpaired: rows.reduce((a, r) => a + r.unpaired.length, 0),
         holes: rows.reduce((a, r) => a + r.holes.length, 0),
       },
     };
@@ -452,10 +421,10 @@ export function createBackfill({ ls, store }) {
   function status() {
     const list = monthList(years());
     const months = store.getMonths().filter((m) => list.includes(m.ym));
-    const completed = months.filter((m) => DONE_STATUSES.includes(m.status));
+    const completed = months.filter((m) => SKIP_STATUSES.includes(m.status) && m.status !== "needs_review");
     const durations = completed.filter((m) => m.started_at && m.finished_at).map((m) => m.finished_at - m.started_at);
     const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null;
-    const remaining = months.length - completed.length;
+    const remaining = months.filter((m) => !SKIP_STATUSES.includes(m.status)).length;
     const range = store.indexRange();
     const state = job.running ? "running" : (savedState() ?? "idle");
     return {
@@ -469,11 +438,12 @@ export function createBackfill({ ls, store }) {
       total: months.length,
       completed: completed.length,
       partial: months.filter((m) => m.status === "partial").length,
+      needsReview: months.filter((m) => m.status === "needs_review").length,
       etaMs: job.running && avg !== null ? Math.round(avg * remaining) : null,
       index: { code: INDEX_CODE, count: range.n, from: range.min, to: range.max },
       errors: job.errors.slice(-8),
       notes: job.notes,
-      warnings: job.warnings.slice(-6),
+      warnings: job.warnings.slice(-8),
       months,
     };
   }
@@ -487,8 +457,9 @@ export function createBackfill({ ls, store }) {
     reset,
     audit,
     auditAll,
+    needsReview,
     monthList,
-    resolveExpiry,
+    expiryCheck,
     refreshIndex,
   };
 }

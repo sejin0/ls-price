@@ -3,49 +3,42 @@
 //   LS_BASE=http://localhost:4010 LS_APPKEY=x LS_APPSECRET=y npm run server
 //
 // 실제 시장에 가깝게 만들기 위한 것들
-//  · 행사가 격자는 server/option/rule.js 규칙을 그대로 씁니다 (등가 근처 2.5, 먼 쪽 5/10).
-//    → "간격을 추정해 걷는" 수집기가 절반만 줍는지, "2.5 전수" 수집기가 누락 0인지 시험됩니다.
+//  · 만기일은 **확정 표(option/expiry.js)** 를 그대로 씁니다 — 수집기와 같은 정답을 봅니다.
+//  · 행사가 격자는 option/rule.js 규칙(지수 수준에 따라 2.5/5/10)을 씁니다.
+//    → 수집기가 간격을 모른 채 2.5 로 전부 훑어도 누락이 없는지 시험됩니다.
 //  · 월물 상장 기간은 만기 100일 전부터.
 //
 // 환경변수
 //   MOCK_HOLIDAY=1           전광판 거래량 0 (휴장일)
-//   MOCK_NODATA_BEFORE=202203 그 이전 월물은 데이터 없음
-//   MOCK_HOLIDAY_DATES=...   휴장일 목록 → 그 달 만기는 직전 거래일로 당겨짐
+//   MOCK_NODATA_BEFORE=202001  그 이전 월물은 데이터 없음
+//   MOCK_HOLIDAY_DATES=...   지수 일봉에서 뺄 날짜 (만기일 지수 없음 → needs_review 시험)
 //   MOCK_BLANK_QUIRK=1       날짜를 비우면 최신이 아닌 오래된 구간을 돌려줌
 //   MOCK_SHIFT_END=1         만기 지난 월물 데이터가 만기일 6거래일 전에서 끊김
-//   MOCK_NO_CONVERGE=1       만기일에 외가격이 0.01로 수렴하지 않음(만기 검증 경고 시험)
-//   MOCK_T2301_PAST=1        만기 지난 월물에도 전광판을 응답(전광판 경로 시험). 기본은 빈 응답 → 격자 탐색
+//   MOCK_T2301_PAST=1        만기 지난 월물에도 전광판을 응답(전광판 대조 시험). 기본은 빈 응답
 //   MOCK_T2301_JANDATE=1     전광판에 jandatecnt(옵션잔존일)를 채움
+//   MOCK_WIDE=1              상장 범위를 넓혀(0.2~2.5배) 100칸 상한 경고 시험
 import http from "node:http";
 import { chainAround } from "./option/rule.js";
+import { expiryOf as tableExpiry } from "./option/expiry.js";
 
 const PAGE = 20;
-const NODATA_BEFORE = process.env.MOCK_NODATA_BEFORE || "202203";
+const NODATA_BEFORE = process.env.MOCK_NODATA_BEFORE || "202001";
 const DAY = 86400000;
 
 const fmt = (ms) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
 const toMs = (d) => Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8));
-const HOLIDAYS = new Set((process.env.MOCK_HOLIDAY_DATES ?? "20260611").split(",").filter(Boolean));
+const HOLIDAYS = new Set((process.env.MOCK_HOLIDAY_DATES ?? "").split(",").filter(Boolean));
 const isWeekday = (d) => ![0, 6].includes(new Date(toMs(d)).getUTCDay()) && !HOLIDAYS.has(d);
 const TODAY = fmt(Date.now());
 
-// 최근 8년 평일(최신순)
+// 최근 8년 평일(최신순) — 표의 만기일이 모두 여기에 들어옵니다
 const allDates = [];
 for (let ms = toMs(TODAY); allDates.length < 8 * 262; ms -= DAY) if (isWeekday(fmt(ms))) allDates.push(fmt(ms));
 
 const idxClose = (d) => Math.round((380 + 35 * Math.sin(toMs(d) / DAY / 70)) * 100) / 100;
 
-// 둘째 목요일, 휴장이면 직전 거래일
-const expiryOf = (ym) => {
-  let ms = Date.UTC(+ym.slice(0, 4), +ym.slice(4) - 1, 1);
-  let n = 0;
-  while (true) {
-    if (new Date(ms).getUTCDay() === 4 && ++n === 2) break;
-    ms += DAY;
-  }
-  while (!isWeekday(fmt(ms))) ms -= DAY;
-  return fmt(ms);
-};
+/** 만기일: 확정 표. 표에 없으면 null (목서버도 추정하지 않습니다) */
+const expiryOf = (ym) => tableExpiry(ym);
 
 const price = (cp, k, d, exp) => {
   const spot = idxClose(d);
@@ -66,7 +59,10 @@ function monthInfo(ym) {
     if (listed <= TODAY) {
       const last = exp < TODAY ? exp : TODAY;
       const center = idxClose(last);
-      const strikes = chainAround(center);
+      // MOCK_WIDE=1 이면 실제보다 훨씬 넓게 상장 (수집기 100칸 상한 경고 시험)
+      const strikes = process.env.MOCK_WIDE
+        ? chainAround(center, { lowerMul: 0.2, upperMul: 2.5 })
+        : chainAround(center);
       let dates = allDates.filter((d) => d >= listed && d <= last);
       if (process.env.MOCK_SHIFT_END && exp < TODAY) dates = dates.slice(6);
       out = { ym, exp, listed, last, strikes, center, dates };
@@ -202,4 +198,4 @@ http
       send({ rsp_cd: "99999", rsp_msg: "unknown tr " + tr });
     });
   })
-  .listen(4010, () => console.log("mock LS on :4010, today =", TODAY));
+  .listen(Number(process.env.PORT || 4010), () => console.log(`mock LS on :${process.env.PORT || 4010}, today =`, TODAY));

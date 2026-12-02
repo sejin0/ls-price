@@ -1,5 +1,5 @@
 // LS TR 호출 + 응답 파싱 (저장은 store 가 담당)
-import { secondThursday } from "./util.js";
+import { expiryOf } from "./expiry.js";
 
 const MARKET = "/futureoption/market-data";
 const INDEX_CHART = "/indtp/chart";
@@ -27,13 +27,14 @@ export const t8427Body = (ym, cp, strike, cursor = { date: " ", time: " " }) => 
 });
 
 /**
- * 월물의 만기일(YYYYMMDD). 둘째 목요일이며, 휴장이면 직전 거래일(지수 일봉의 거래일 목록으로 판단).
- * 아직 만기 전이면 null (이 경우 '가장 최근'부터 조회).
+ * 월물의 만기일(YYYYMMDD). **확정 표(expiry.js)** 에서 가져옵니다.
+ * 표에 없는 월물은 null (추정하지 않습니다).
  */
 export function expiryDateFor(store, ym, todayYmd) {
-  const nominal = secondThursday(ym);
-  if (nominal >= todayYmd) return null;
-  return store.indexOnOrBefore(nominal)?.date ?? nominal;
+  const date = expiryOf(ym);
+  if (!date) return null;
+  if (date >= todayYmd) return null; // 아직 만기 전 → '가장 최근'부터 조회
+  return store.indexOn(date)?.date ?? date;
 }
 
 /**

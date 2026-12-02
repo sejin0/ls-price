@@ -26,3 +26,6 @@ dist-ssr
 
 # SQLite 이력 DB
 data/
+
+# 검증 하네스 임시 데이터
+.verify/

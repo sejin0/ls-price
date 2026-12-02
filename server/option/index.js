@@ -5,7 +5,9 @@ import { openStore } from "./db.js";
 import { createLs } from "./ls.js";
 import { expiryDateFor, fetchBoard, nearest, t8427Body } from "./series.js";
 import { createSim, expiryInfo } from "./sim.js";
-import { nowMs, secondThursday, ymdKst } from "./util.js";
+import { expiryOf } from "./expiry.js";
+import { optionCode } from "./optcode.js";
+import { nowMs, ymdKst } from "./util.js";
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 const HISTORY_DAYS = Number(process.env.HISTORY_DAYS || 50); // 월물표 화면에서 D-0 ~ D-N
@@ -229,7 +231,7 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
       const request = t8427Body(ym, cp, strike, { date, time: " " });
       const { json, trCont } = await ls.post("/futureoption/market-data", "t8427", request);
       const rows = Array.isArray(json.t8427OutBlock1) ? json.t8427OutBlock1 : [];
-      const expiryGuess = { nominal: secondThursday(ym), expiry: expiryDateFor(store, ym, ymdKst(nowMs())) };
+      const expiryGuess = { table: expiryOf(ym), expiry: expiryDateFor(store, ym, ymdKst(nowMs())), optcode: optionCode(cp, ym, strike) };
       res.json({ expiryGuess, request, trCont, rowCount: rows.length, firstRows: rows.slice(0, 3), lastRow: rows[rows.length - 1] ?? null, outBlock: json.t8427OutBlock ?? null, rsp_cd: json.rsp_cd, rsp_msg: json.rsp_msg });
     } catch (e) {
       res.status(502).json({ error: errMsg(e) });
