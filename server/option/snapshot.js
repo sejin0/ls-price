@@ -93,13 +93,16 @@ export function createSnapshot({ ls, store }) {
   /**
    * 한 종목: 그 날짜부터 과거로 받습니다.
    *
-   *  - 과거 날짜는 일봉이 이미 확정이므로, 저장돼 있으면 건너뜁니다(재실행이 가볍습니다).
-   *  - **오늘(force)은 건너뛰지 않습니다.** 장중에 받은 값은 현재가(잠정)라서, 장 마감 후
-   *    다시 실행하면 종가로 덮어써야 하기 때문입니다. DB upsert 가 덮어쓰기를 하므로
-   *    같은 날짜 행은 갱신됩니다.
+   *  - **과거** 날짜는 일봉이 이미 확정이므로, 저장돼 있으면 건너뜁니다(재실행이 가볍습니다).
+   *  - **오늘(force)**: 장중 값은 현재가(잠정)라서 장 마감 후 다시 실행하면 종가로 덮어써야 합니다.
+   *    그 당일 값은 **전광판(t2301) upsert** 가 갱신하므로, 전광판이 이 종목 가격을 주고
+   *    (boardCovers) 과거 이력도 이미 있으면 t8427 을 다시 부르지 않습니다.
+   *    → 매일 갱신이 (종목수 × 2)회 호출에서 전광판 3회로 줄어듭니다.
+   *    전광판이 없어 격자 탐색으로 간 월물(boardCovers=false)은 당일 값도 t8427 로 받습니다.
    */
-  async function fetchOne(ym, cp, strike, date, force = false) {
+  async function fetchOne(ym, cp, strike, date, force = false, boardCovers = false) {
     if (!force && store.cellOn(ym, cp, strike, date)) return { skipped: true, rows: 0 };
+    if (force && boardCovers && store.maxDate(ym, cp, strike)) return { skipped: true, rows: 0, viaBoard: true };
     if (job.stop) throw new Stop();
     job.current = `${ym} · ${cp === "C" ? "콜" : "풋"} ${strike}`;
     job.calls++;
@@ -136,7 +139,14 @@ export function createSnapshot({ ls, store }) {
     }
 
     const found = new Set();
-    if (board && board.strikes.length >= 3) {
+    // 전광판이 이 월물의 행사가 목록을 줬는가 — 당일 값도 전광판 값으로 확정할 수 있다는 뜻
+    const hasBoard = Boolean(board && board.strikes.length >= 3);
+    // 전광판이 **실제로 가격(>0)을 주는 종목**. 이 종목만 당일 값을 전광판으로 확정합니다.
+    // (가격이 0인 칸은 upsert 대상에서 빠지므로, 그때는 t8427 로 받아야 합니다)
+    const boardPriced = new Set();
+    if (hasBoard) {
+      for (const r of board.calls) if (Number(r.price) > 0) boardPriced.add(`C|${Number(r.actprice)}`);
+      for (const r of board.puts) if (Number(r.price) > 0) boardPriced.add(`P|${Number(r.actprice)}`);
       for (const k of board.strikes) if (k >= lo && k <= hi) found.add(k);
       note(`${ym}: 전광판 행사가 ${found.size}개 사용`);
     } else {
@@ -169,8 +179,8 @@ export function createSnapshot({ ls, store }) {
       if (job.stop) throw new Stop();
       for (const cp of ["C", "P"]) {
         try {
-          // 오늘은 건너뛰지 않습니다. 장중에 받은 현재가를 장 마감 후 다시 받아 종가로 덮어씁니다.
-          await fetchOne(ym, cp, s, date, today);
+          // 오늘 값은 전광판이 가격을 주는 종목이면 그 값으로 확정되므로 t8427 을 생략합니다.
+          await fetchOne(ym, cp, s, date, today, boardPriced.has(`${cp}|${s}`));
         } catch (e) {
           if (e instanceof Stop) throw e;
           job.errors.push(`${ym} ${cp}${s}: ${e instanceof Error ? e.message : e}`);
