@@ -420,7 +420,13 @@ export function createBackfill({ ls, store }) {
 
   function status() {
     const list = monthList(years());
-    const months = store.getMonths().filter((m) => list.includes(m.ym));
+    const rows = store.getMonths().filter((m) => list.includes(m.ym));
+    // 수집 중인 월물의 strikes/rows 는 **월물이 끝나는 순간에만** backfill_months 에 기록됩니다.
+    // 그래서 진행 중에는 화면에 항상 0개로 보였습니다. 실제 진행량을 보여주려고 DB 에서 바로 셉니다.
+    // (daily 는 종목을 받을 때마다 즉시 저장되므로 이 값이 곧 "지금까지 모은 양"입니다)
+    const months = rows.map((m) =>
+      m.status === "running" ? { ...m, strikes: store.strikeCount(m.ym), rows: store.rowCount(m.ym) } : m,
+    );
     const completed = months.filter((m) => SKIP_STATUSES.includes(m.status) && m.status !== "needs_review");
     const durations = completed.filter((m) => m.started_at && m.finished_at).map((m) => m.finished_at - m.started_at);
     const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null;
