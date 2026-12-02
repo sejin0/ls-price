@@ -51,6 +51,23 @@ interface MonthInfo {
   daysLeft: number;
   expired: boolean;
 }
+/** /api/option/snapshot/status 응답 */
+interface SnapStatus {
+  running: boolean;
+  date: string | null;
+  current: string;
+  phase: string;
+  startedAt: number;
+  finishedAt: number;
+  calls: number;
+  notes: string[];
+  errors: string[];
+}
+/** /api/option/snapshot/months 응답 */
+interface SnapPlan {
+  months: { ym: string; expiry: string | null; hasBoard: boolean }[];
+  missing: string | null;
+}
 
 const COLOR = { up: "#e5322d", down: "#1c6ee0", flat: "#6b7280" };
 const num = (v: number | null | undefined, d = 2) =>
@@ -62,6 +79,10 @@ const fmtDate = (s: string) => {
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)} (${wd})`;
 };
 const monthLabel = (ym: string) => `${ym.slice(0, 4)}년 ${Number(ym.slice(4))}월`;
+/** YYYYMMDD → <input type="date"> 값 */
+const toIso = (ymd: string) => (/^\d{8}$/.test(ymd) ? `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}` : "");
+/** 20261210 → 12/10 */
+const mmdd = (ymd: string | null) => (ymd && /^\d{8}$/.test(ymd) ? `${ymd.slice(4, 6)}/${ymd.slice(6, 8)}` : "-");
 
 async function getJson<T>(url: string): Promise<T> {
   const r = await fetch(url);
@@ -164,24 +185,80 @@ export default function OptionBoard() {
   const [error, setError] = useState("");
   const [pick, setPick] = useState<SimTarget | null>(null);
   const atmRowRef = useRef<HTMLTableRowElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  // ── 그날 3개월물 수집 (현월물·근월물·차근월물) ──
+  const [today, setToday] = useState("");
+  const [snapDate, setSnapDate] = useState(""); // YYYYMMDD
+  const [snapPlan, setSnapPlan] = useState<SnapPlan | null>(null);
+  const [snap, setSnap] = useState<SnapStatus | null>(null);
+  const [snapMsg, setSnapMsg] = useState("");
 
   // 월물 목록 (수집이 끝났거나 매일 수집된 월물)
+  // 기본 선택은 **금월**(오늘 기준)입니다. 아직 금월이 수집되지 않았으면 가장 최근 월물로 대체합니다.
+  const loadMonths = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
+    let stop = false;
+    const run = async () => {
+      try {
+        const j = await getJson<{ months: MonthInfo[]; today: string }>("/api/option/months");
+        if (stop) return;
+        setMonths(j.months);
+        setToday(j.today ?? "");
+        setSnapDate((d) => d || j.today || "");
+        setYm((cur) => {
+          if (cur) return cur;
+          const curYm = (j.today ?? "").slice(0, 6);
+          return j.months.find((m) => m.ym === curYm)?.ym ?? j.months[0]?.ym ?? "";
+        });
+      } catch (e) {
+        if (!stop) setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    loadMonths.current = run;
+    void run();
+    return () => {
+      stop = true;
+    };
+  }, []);
+
+  // 수집할 3개월물 미리보기 (날짜를 바꾸면 다시 조회)
+  useEffect(() => {
+    if (!/^\d{8}$/.test(snapDate)) return;
     let stop = false;
     (async () => {
       try {
-        const j = await getJson<{ months: MonthInfo[] }>("/api/option/months");
-        if (stop) return;
-        setMonths(j.months);
-        setYm((cur) => cur || j.months[0]?.ym || "");
-      } catch (e) {
-        if (!stop) setError(e instanceof Error ? e.message : String(e));
+        const j = await getJson<SnapPlan>(`/api/option/snapshot/months?date=${snapDate}`);
+        if (!stop) setSnapPlan(j);
+      } catch {
+        if (!stop) setSnapPlan(null);
       }
     })();
     return () => {
       stop = true;
     };
-  }, []);
+  }, [snapDate]);
+
+  // 수집 진행 상황 (실행 중일 때만 2초 간격)
+  useEffect(() => {
+    if (!snap?.running) return undefined;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const j = await getJson<SnapStatus>("/api/option/snapshot/status");
+        if (stop) return;
+        setSnap(j);
+        if (!j.running) void loadMonths.current(); // 끝나면 월물 목록 갱신
+      } catch {
+        /* 무시 */
+      }
+    };
+    const id = setInterval(tick, 2000);
+    return () => {
+      stop = true;
+      clearInterval(id);
+    };
+  }, [snap?.running]);
 
   // 저장본 불러오기
   useEffect(() => {
@@ -253,9 +330,16 @@ export default function OptionBoard() {
     return all.slice(Math.max(0, ai - range), ai + range + 1);
   }, [board?.rows, range, atm]);
 
-  // 등가 행이 항상 보이도록 스크롤 위치를 맞춥니다.
+  // 등가 행이 항상 표 한가운데 오도록 스크롤 위치를 맞춥니다.
+  //  · scrollIntoView 는 페이지 자체까지 스크롤해서 화면이 튀므로, 표 상자의 scrollTop 만 직접 계산합니다.
+  //  · 지수가 매일 바뀌므로 등가 행 번호도 매일 달라집니다 → 행이 아니라 등가 행 기준으로 중앙 정렬.
   useEffect(() => {
-    if (atmRowRef.current) atmRowRef.current.scrollIntoView({ block: "center" });
+    const box = scrollRef.current;
+    const row = atmRowRef.current;
+    if (!box || !row) return;
+    const b = box.getBoundingClientRect();
+    const r = row.getBoundingClientRect();
+    box.scrollTop += r.top - b.top - b.height / 2 + r.height / 2;
   }, [board?.ym, board?.date, range, atm]);
 
   const cur = months.find((m) => m.ym === ym);
@@ -263,6 +347,47 @@ export default function OptionBoard() {
   const expired = board?.expired ?? cur?.expired ?? false;
   const liveIndex = board?.atmIndex ?? null;
   const dateLabel = live ? "실시간 (오늘 장중)" : board?.date ? `${fmtDate(board.date)}  ·  D-${index}` : "저장된 날짜 없음";
+
+  // ── 그날 3개월물 수집 실행 / 중지 ──
+  const snapBusy = Boolean(snap?.running);
+  const runSnap = async () => {
+    if (snapBusy) return;
+    if (!/^\d{8}$/.test(snapDate)) {
+      setSnapMsg("날짜를 먼저 선택하세요.");
+      return;
+    }
+    setSnapMsg("시작하는 중…");
+    try {
+      const r = await fetch(`/api/option/snapshot/run?date=${snapDate}`, { method: "POST" });
+      const j = (await r.json().catch(() => ({}))) as { ok?: boolean; reason?: string };
+      if (!r.ok || !j.ok) {
+        setSnapMsg(j.reason ?? `시작 실패 (${r.status})`);
+        return;
+      }
+      setSnapMsg("");
+      setSnap({
+        running: true,
+        date: snapDate,
+        current: "",
+        phase: "",
+        startedAt: Date.now(),
+        finishedAt: 0,
+        calls: 0,
+        notes: [],
+        errors: [],
+      });
+    } catch (e) {
+      setSnapMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const stopSnap = async () => {
+    try {
+      await fetch("/api/option/snapshot/stop", { method: "POST" });
+      setSnapMsg("중단 요청을 보냈습니다. 진행 중인 종목까지만 받고 멈춥니다.");
+    } catch (e) {
+      setSnapMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const onPick = (row: BoardRow, side: "c" | "p") => {
     const cell = side === "c" ? row.c : row.p;
@@ -284,6 +409,107 @@ export default function OptionBoard() {
     <div style={{ padding: "16px 20px 28px", display: "flex", gap: 16, alignItems: "flex-start" }}>
       {/* ───── 좌: 월물표 ───── */}
       <div style={{ flex: 1, minWidth: 0 }}>
+        {/* ── 그날 3개월물 수집 (현월물·근월물·차근월물) ──
+            5년 일괄 수집과 별개입니다. 날짜를 넣고 누르면 그 날짜 기준 3개 월물의
+            당일 가격을 받아옵니다. 매일 저녁 이걸 돌리면 12·1·2월물이 갱신됩니다. */}
+        <details open style={{ border: "1px solid #e5e7eb", borderRadius: 10, background: "#fafafa", padding: "8px 12px", marginBottom: 10 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 700, color: "#374151", listStyle: "revert" }}>
+            그날 3개월물 수집 <span style={{ fontWeight: 400, color: "#9ca3af" }}>현월물 · 근월물 · 차근월물 (매일 저녁 배치)</span>
+            {snapBusy && <span style={{ marginLeft: 8, color: "#b45309", fontWeight: 600 }}>● 수집 중</span>}
+          </summary>
+
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+            <input
+              type="date"
+              value={toIso(snapDate)}
+              max={toIso(today)}
+              onChange={(e) => {
+                const v = e.target.value.replace(/-/g, "");
+                setSnapDate(/^\d{8}$/.test(v) ? v : "");
+                setSnapMsg("");
+              }}
+              style={{ padding: "5px 8px", borderRadius: 8, border: "1px solid #d1d5db", fontSize: 12.5, fontVariantNumeric: "tabular-nums" }}
+            />
+            {today && snapDate !== today && (
+              <button onClick={() => setSnapDate(today)} style={{ padding: "4px 8px", borderRadius: 7, border: "1px solid #d1d5db", background: "#fff", fontSize: 11, cursor: "pointer" }}>
+                최근 거래일({mmdd(today)})
+              </button>
+            )}
+            <button
+              onClick={() => void runSnap()}
+              disabled={snapBusy || !/^\d{8}$/.test(snapDate)}
+              style={{
+                padding: "6px 14px",
+                borderRadius: 8,
+                border: "1px solid #1d4ed8",
+                background: snapBusy ? "#93c5fd" : "#1d4ed8",
+                color: "#fff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: snapBusy ? "default" : "pointer",
+              }}
+            >
+              {snapBusy ? "수집 중…" : "수집"}
+            </button>
+            {snapBusy && (
+              <button onClick={() => void stopSnap()} style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid #dc2626", background: "#fff", color: "#dc2626", fontWeight: 700, fontSize: 12.5, cursor: "pointer" }}>
+                중지
+              </button>
+            )}
+            {snapMsg && <span style={{ fontSize: 11.5, color: "#b45309" }}>{snapMsg}</span>}
+          </div>
+
+          {/* 어떤 월물 3개를 받게 되는지 미리보기 */}
+          {snapPlan && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8, fontSize: 11.5 }}>
+              {snapPlan.months.map((m, i) => (
+                <span
+                  key={m.ym}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 999,
+                    background: m.hasBoard ? "#dcfce7" : "#f3f4f6",
+                    border: `1px solid ${m.hasBoard ? "#86efac" : "#e5e7eb"}`,
+                    color: "#374151",
+                  }}
+                  title={m.hasBoard ? "이미 수집된 월물입니다" : "아직 수집 전"}
+                >
+                  <b>{["현월물", "근월물", "차근월물"][i] ?? `${i + 1}번째`}</b> {monthLabel(m.ym)}
+                  {m.expiry ? ` · 만기 ${mmdd(m.expiry)}` : " · 만기일 미확정"}
+                </span>
+              ))}
+              {snapPlan.missing && <span style={{ color: "#dc2626" }}>{snapPlan.missing}</span>}
+            </div>
+          )}
+
+          {/* 진행 상황 */}
+          {snap && (snap.running || snap.notes.length > 0 || snap.errors.length > 0) && (
+            <div style={{ marginTop: 8, fontSize: 11.5, color: "#374151", background: "#fff", border: "1px solid #f3f4f6", borderRadius: 8, padding: "6px 10px" }}>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <span>{snap.running ? "진행 중" : "마지막 실행 완료"}</span>
+                {snap.date && <span>기준일 {fmtDate(snap.date)}</span>}
+                {snap.phase && <span style={{ color: "#6b7280" }}>{snap.phase}</span>}
+                {snap.calls > 0 && <span style={{ color: "#9ca3af" }}>호출 {snap.calls}회</span>}
+                {snap.current && <span style={{ fontWeight: 700, color: "#1d4ed8" }}>{snap.current}</span>}
+              </div>
+              {snap.notes.length > 0 && (
+                <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "#6b7280", lineHeight: 1.5 }}>
+                  {snap.notes.slice(-6).map((n) => (
+                    <li key={n}>{n}</li>
+                  ))}
+                </ul>
+              )}
+              {snap.errors.length > 0 && (
+                <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "#dc2626", lineHeight: 1.5 }}>
+                  {snap.errors.slice(-4).map((n) => (
+                    <li key={n}>{n}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </details>
+
         {/* 월물 선택 + 좌우 이동 */}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
           <button style={navBtn(!prevMonth)} disabled={!prevMonth} onClick={() => moveMonth(prevMonth)} title={prevMonth ? `${monthLabel(prevMonth.ym)}로` : "이전 월물 없음"}>
@@ -366,7 +592,7 @@ export default function OptionBoard() {
           </label>
         </div>
 
-        <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, overflow: "auto", maxHeight: "calc(100vh - 230px)", background: "#fff" }}>
+        <div ref={scrollRef} style={{ border: "1px solid #e5e7eb", borderRadius: 10, overflow: "auto", maxHeight: "calc(100vh - 230px)", background: "#fff" }}>
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr>

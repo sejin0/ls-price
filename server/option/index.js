@@ -5,7 +5,8 @@ import { openStore } from "./db.js";
 import { createLs } from "./ls.js";
 import { expiryDateFor, fetchBoard, nearest, t8427Body } from "./series.js";
 import { createSim, expiryInfo } from "./sim.js";
-import { expiryOf } from "./expiry.js";
+import { createSnapshot } from "./snapshot.js";
+import { expiryOf, frontMonths } from "./expiry.js";
 import { optionCode } from "./optcode.js";
 import { nowMs, ymdKst } from "./util.js";
 
@@ -18,6 +19,7 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
   const backfill = createBackfill({ ls, store });
   const daily = createDaily({ ls, store, enabled });
   const sim = createSim({ store });
+  const snapshot = createSnapshot({ ls, store });
 
   const needKeys = (res) => {
     if (enabled) return false;
@@ -62,6 +64,31 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
     const r = await daily.runNow();
     res.status(r.ok ? 202 : 409).json(r);
   });
+
+  // ───────── 그날 3개월물 수집 (현월물·근월물·차근월물) ─────────
+  // 5년 일괄 수집과 별개입니다. 날짜를 주면 그 날짜 기준 3개 월물의 당일 가격을 받아옵니다.
+  app.get("/api/option/snapshot/status", (_req, res) => res.json({ ...snapshot.status(), enabled }));
+
+  // 어떤 날짜를 넣으면 어떤 월물 3개를 받는지 미리 보여줍니다 (수집 전 확인용)
+  app.get("/api/option/snapshot/months", (req, res) => {
+    const date = String(req.query.date ?? ymdKst(nowMs()));
+    if (!/^\d{8}$/.test(date)) return res.status(400).json({ error: "date=YYYYMMDD 가 필요합니다." });
+    const list = frontMonths(date, Number(process.env.SNAPSHOT_MONTHS || 3));
+    return res.json({
+      date,
+      months: list.map((ym) => ({ ym, expiry: expiryOf(ym), hasBoard: Boolean(store.getBoard(ym)) })),
+      missing: list.length < 3 ? `만기일 표에 ${date} 이후 월물이 ${list.length}개뿐입니다 (표 갱신 필요)` : null,
+    });
+  });
+
+  app.post("/api/option/snapshot/run", (req, res) => {
+    if (needKeys(res)) return;
+    const date = String(req.query.date ?? "").trim();
+    const r = snapshot.run(date);
+    res.status(r.ok ? 202 : 409).json(r);
+  });
+
+  app.post("/api/option/snapshot/stop", (_req, res) => res.json({ stopping: snapshot.stop() }));
 
   // ───────── 월물표 화면 ─────────
   // 월물 목록 + 만기일/남은 일수. 좌우 < > 이동에 쓰이고, 시뮬레이터 가능 여부도 여기서 판단합니다.
