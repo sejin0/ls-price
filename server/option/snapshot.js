@@ -10,11 +10,14 @@
 //      - 응답이 없으면 등가에서 2.5씩 위/아래로 훑습니다 (연속 미상장 12칸이면 그쪽 끝)
 //   4) 콜/풋은 행사가가 쌍이고 종목코드는 1번째 자리만 2↔3 → 콜을 찾으면 풋도 받습니다
 //   5) 각 종목은 **그 날짜부터 과거로** 최대 50봉. 월물표의 D-0 ~ D-50 이동분이 여기서 나옵니다.
-//   6) 이미 그 날짜 행이 있으면 건너뜁니다 → 다시 눌러도 중복 호출이 없습니다.
+//   6) **과거** 날짜는 이미 저장돼 있으면 건너뜁니다 → 다시 눌러도 중복 호출이 없습니다.
+//      **오늘** 날짜는 건너뛰지 않습니다. 장중에 받은 값은 현재가(잠정)이고,
+//      장 마감 후 다시 실행하면 그 값이 종가로 덮어써져야 하기 때문입니다.
+//      (당일 값은 전광판 t2301 의 price 를 씁니다 — 장중이면 현재가, 마감 후면 종가)
 
-import { addDays, nowMs } from "./util.js";
+import { addDays, minutesKst, nowMs, ymdKst } from "./util.js";
 import { expiryOf, frontMonths } from "./expiry.js";
-import { fetchBoard, fetchIndexDaily, fetchSeries, nearest } from "./series.js";
+import { boardToDailyRows, fetchBoard, fetchIndexDaily, fetchSeries, nearest } from "./series.js";
 
 const STEP = 2.5; // 등가·행사가 격자 단위.
 const WING_SLOTS = Number(process.env.BACKFILL_WING_SLOTS || 100); // 등가 ±몇 칸
@@ -22,10 +25,24 @@ const EMPTY_RUN = Number(process.env.BACKFILL_EMPTY_RUN || 12); // 연속 미상
 const ROWS = Number(process.env.BACKFILL_ROWS ?? 50); // 종목당 일봉 수 (만기일 기준 50거래일)
 const INDEX_CODE = process.env.INDEX_CODE || "101"; // KOSPI200
 const MONTHS = Number(process.env.SNAPSHOT_MONTHS || 3); // 현월물 포함 몇 개월
+// 장 마감 시각(15:50). 이 전에 받은 당일 값은 **현재가(잠정)** 이므로 확정으로 치지 않습니다.
+const SETTLE_MIN = Number(process.env.SNAPSHOT_SETTLE_MIN || 15 * 60 + 50);
 
 class Stop extends Error {}
 
 const r2 = (v) => Math.round(v * 100) / 100;
+
+/** 그 날짜가 오늘(KST)인가 — 오늘 값은 확정이 아니라 계속 바뀝니다. */
+const isToday = (date) => date === ymdKst(nowMs());
+
+/**
+ * 지금 시각이 "장 마감 후"인가 (15:50 이후 ~ 익일 08:00).
+ * 이때 받은 당일 값만 종가로 확정됩니다. 장중에 받은 값은 현재가(잠정)입니다.
+ */
+const settleNow = () => {
+  const m = minutesKst(nowMs());
+  return m >= SETTLE_MIN || m < 8 * 60;
+};
 
 export function createSnapshot({ ls, store }) {
   const job = {
@@ -65,16 +82,24 @@ export function createSnapshot({ ls, store }) {
   async function ensureIndex(date) {
     const needFrom = addDays(date, -20);
     const range = store.indexRange();
-    if (range.n > 0 && range.min <= needFrom && range.max >= date) return;
+    // 오늘 날짜의 지수는 장중에 계속 움직입니다(잠정). 그래서 오늘은 매번 다시 받습니다.
+    if (date !== ymdKst(nowMs()) && range.n > 0 && range.min <= needFrom && range.max >= date) return;
     job.phase = "지수 일봉";
     job.current = `${INDEX_CODE} 지수 일봉`;
     await fetchIndexDaily(ls, store, { code: INDEX_CODE, needFrom: addDays(date, -10) });
     note(`지수 일봉 보충 (${store.indexRange().min} ~ ${store.indexRange().max})`);
   }
 
-  /** 한 종목: 그 날짜부터 과거로 받습니다. 이미 있으면 건너뜁니다. */
-  async function fetchOne(ym, cp, strike, date) {
-    if (store.cellOn(ym, cp, strike, date)) return { skipped: true, rows: 0 };
+  /**
+   * 한 종목: 그 날짜부터 과거로 받습니다.
+   *
+   *  - 과거 날짜는 일봉이 이미 확정이므로, 저장돼 있으면 건너뜁니다(재실행이 가볍습니다).
+   *  - **오늘(force)은 건너뛰지 않습니다.** 장중에 받은 값은 현재가(잠정)라서, 장 마감 후
+   *    다시 실행하면 종가로 덮어써야 하기 때문입니다. DB upsert 가 덮어쓰기를 하므로
+   *    같은 날짜 행은 갱신됩니다.
+   */
+  async function fetchOne(ym, cp, strike, date, force = false) {
+    if (!force && store.cellOn(ym, cp, strike, date)) return { skipped: true, rows: 0 };
     if (job.stop) throw new Stop();
     job.current = `${ym} · ${cp === "C" ? "콜" : "풋"} ${strike}`;
     job.calls++;
@@ -95,6 +120,7 @@ export function createSnapshot({ ls, store }) {
     const idx = store.indexOnOrBefore(date);
     if (!idx) throw new Error(`${ym}: ${date} 이전의 ${INDEX_CODE} 지수가 없습니다 (등가를 정할 수 없음)`);
 
+    const today = isToday(date);
     const atm = r2(Math.round(idx.close / STEP) * STEP);
     const lo = r2(Math.max(STEP, atm - WING_SLOTS * STEP));
     const hi = r2(atm + WING_SLOTS * STEP);
@@ -143,11 +169,26 @@ export function createSnapshot({ ls, store }) {
       if (job.stop) throw new Stop();
       for (const cp of ["C", "P"]) {
         try {
-          await fetchOne(ym, cp, s, date);
+          // 오늘은 건너뛰지 않습니다. 장중에 받은 현재가를 장 마감 후 다시 받아 종가로 덮어씁니다.
+          await fetchOne(ym, cp, s, date, today);
         } catch (e) {
           if (e instanceof Stop) throw e;
           job.errors.push(`${ym} ${cp}${s}: ${e instanceof Error ? e.message : e}`);
         }
+      }
+    }
+
+    // ── 오늘 값은 전광판(t2301)으로 한 번 더 덮어씁니다 ──
+    //  t8427(과거 일봉)은 장중인 당일 봉을 안 줄 수 있습니다. 전광판의 price 는
+    //  장중이면 현재가, 마감 후면 그날 종가입니다. 그래서 오늘 날짜만 이 값으로 확정합니다.
+    if (board && today) {
+      const rows = boardToDailyRows(board, date).filter((r) => r.strike >= lo && r.strike <= hi && r.close !== null && r.close > 0);
+      const vol = [...board.calls, ...board.puts].reduce((a, r) => a + (Number(r.volume) || 0), 0);
+      if (vol > 0 && rows.length > 0) {
+        store.upsertMany(rows);
+        note(`${ym}: 전광판 ${rows.length}건으로 당일 값 갱신 — ${settleNow() ? "장 마감 후이므로 종가" : "장중이므로 현재가(잠정)"}`);
+      } else {
+        note(`${ym}: 전광판 거래량 0 — 휴장일이거나 개장 전이라 당일 값은 건드리지 않습니다`);
       }
     }
 
