@@ -81,11 +81,17 @@ export function registerOptionHistory(app, { getToken, lsBase, enabled }) {
     });
   });
 
-  app.post("/api/option/snapshot/run", (req, res) => {
+  app.post("/api/option/snapshot/run", async (req, res) => {
     if (needKeys(res)) return;
     const date = String(req.query.date ?? "").trim();
-    const r = snapshot.run(date);
-    res.status(r.ok ? 202 : 409).json(r);
+    // snapshot.run 은 async 입니다 — await 하지 않으면 Promise 를 그대로 직렬화해
+    // r.ok 가 undefined 가 되고(→ 무조건 409), reason 도 사라집니다.
+    try {
+      const r = await snapshot.run(date);
+      res.status(r.ok ? 202 : 409).json(r);
+    } catch (e) {
+      res.status(500).json({ ok: false, reason: errMsg(e) });
+    }
   });
 
   app.post("/api/option/snapshot/stop", (_req, res) => res.json({ stopping: snapshot.stop() }));
