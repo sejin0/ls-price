@@ -95,25 +95,30 @@ export function createSnapshot({ ls, store }) {
    *
    *  - **과거** 날짜는 일봉이 이미 확정이므로, 저장돼 있으면 건너뜁니다(재실행이 가볍습니다).
    *  - **오늘(force)**: 장중 값은 현재가(잠정)라서 장 마감 후 다시 실행하면 종가로 덮어써야 합니다.
-   *    그 당일 값은 **전광판(t2301) upsert** 가 갱신하므로, 전광판이 이 종목 가격을 주고
-   *    (boardCovers) 과거 이력도 이미 있으면 t8427 을 다시 부르지 않습니다.
-   *    → 매일 갱신이 (종목수 × 2)회 호출에서 전광판 3회로 줄어듭니다.
-   *    전광판이 없어 격자 탐색으로 간 월물(boardCovers=false)은 당일 값도 t8427 로 받습니다.
+   *    그 당일 값은 **전광판(t2301) upsert** 가 갱신하므로, 전광판이 이 종목 가격을 주면
+   *    t8427 을 생략할 수 있습니다 — 단, **비어 있는 날이 오늘뿐일 때만**.
+   *  - 며칠 밀려서 어제·그제가 비어 있으면, 오늘을 눌러도 그 구멍을 일봉으로 메워야 합니다.
+   *    (t8427 은 20행씩 거꾸로 주므로, 대상 날짜에서 시작하면 그 사이 날들이 한 번에 채워집니다)
+   *    → 그래서 '전광판이 있으니 무조건 생략'이 아니라 **직전 거래일까지 저장돼 있는지**를 봅니다.
    */
   async function fetchOne(ym, cp, strike, date, force = false, boardCovers = false) {
     if (!force && store.cellOn(ym, cp, strike, date)) return { skipped: true, rows: 0 };
-    if (force && boardCovers && store.maxDate(ym, cp, strike)) return { skipped: true, rows: 0, viaBoard: true };
+    // 직전 거래일(지수 일봉 = 거래일 달력). 이 날까지 저장돼 있으면 오늘만 비어 있다는 뜻입니다.
+    const prevTd = store.indexOnOrBefore(addDays(date, -1))?.date ?? null;
+    const last = store.maxDate(ym, cp, strike);
+    const noGap = Boolean(prevTd) && Boolean(last) && last >= prevTd;
+    if (force && boardCovers && noGap) return { skipped: true, rows: 0, viaBoard: true };
     if (job.stop) throw new Stop();
     job.current = `${ym} · ${cp === "C" ? "콜" : "풋"} ${strike}`;
     job.calls++;
-    // stopAt: 이미 저장된 최신일. 있으면 1페이지만 받고 멈춰서 매일 갱신이 가볍습니다.
+    // stopAt: 이미 저장된 최신일. 있으면 그 날에서 멈춰 불필요한 과거 조회를 막습니다.
     const r = await fetchSeries(ls, store, {
       ym,
       cp,
       strike,
       startDate: date,
       maxRows: ROWS,
-      stopAt: store.maxDate(ym, cp, strike),
+      stopAt: last,
     });
     return { skipped: false, rows: r.rows, code: r.code, newest: r.newest };
   }
